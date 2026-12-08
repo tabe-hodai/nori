@@ -1,6 +1,6 @@
 #!/bin/sh
 # nori: install a minimal Debian 13 over this machine, from a rescue system in RAM.
-#   sh nori.sh [--ssh-key KEY] [--password PASS] [--net dhcp|static] [--tz ZONE] [--cn]
+#   sh nori.sh [--ssh-key KEY] [--password PASS] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap SIZE] [--cn]
 set -eu
 
 SUITE=trixie
@@ -8,7 +8,7 @@ MIRROR=http://deb.debian.org/debian
 ALPINE=https://dl-cdn.alpinelinux.org/alpine/latest-stable
 
 usage() {
-    echo "Usage: $0 [--ssh-key <public-key>] [--password <password>] [--net dhcp|static] [--tz ZONE] [--cn]" >&2
+    echo "Usage: $0 [--ssh-key <public-key>] [--password <password>] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap SIZE] [--cn]" >&2
     exit 1
 }
 die() { echo "nori: $*" >&2; exit 1; }
@@ -17,11 +17,12 @@ step() {
     echo "nori: $_t $*"; [ "$RESUME" = 0 ] || echo "nori: $*" > /dev/console 2>/dev/null || true
 }
 
-SSH_KEY= PASSWORD= PW_HASH= NET_MODE= TZ_NAME= RESUME=0 CN=0 DISK= USE_UEFI=
+SSH_KEY= PASSWORD= PW_HASH= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 ZRAM= ZSWAP= DISK= USE_UEFI=
 while [ $# -gt 0 ]; do
     case $1 in
         --resume) RESUME=1; shift; continue ;;  # in the rescue
         --cn) CN=1; shift; continue ;;
+        --btrfs) BTRFS=1; shift; continue ;;
     esac
     [ $# -ge 2 ] || usage
     case $1:$2 in
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
         --password:?*) PASSWORD=$2 ;;
         --net:dhcp) NET_MODE=1 ;; --net:static) NET_MODE=2 ;;
         --tz:*) TZ_NAME=$2 ;;
+        --zram:?*) ZRAM=$2 ;; --zswap:?*) ZSWAP=$2 ;;
         *) usage ;;
     esac
     shift 2
@@ -36,6 +38,21 @@ done
 [ "$RESUME" = 0 ] || . /root/nori.env
 # --cn: mainland China mirrors, as dl-cdn.alpinelinux.org and deb.debian.org are often cut off from there
 [ "$CN" = 0 ] || { MIRROR=http://mirrors.aliyun.com/debian; ALPINE=https://mirrors.aliyun.com/alpine/latest-stable; }
+
+# SIZE: 512, 512M, 1.5G or 200% of the RAM, in MB; with % as $2, a percentage stays one (zram's follows the RAM)
+size() {
+    _n=$(printf '%s\n' "$1" | awk -v pct="${2:-}" -v ram="$(awk '/^MemTotal:/ {print $2 / 1024}' /proc/meminfo 2>/dev/null)" '
+        /^[0-9]*\.?[0-9]+[MmGg%]?$/ {
+            n = $0 + 0
+            if (/%$/) { if (pct) { n = int(n); if (n > 0) print n "%"; exit } n = n * ram / 100 }
+            else if (/[Gg]$/) n *= 1024
+            n = int(n); if (n > 0) print n }')
+    [ -n "$_n" ] || die "invalid size: $1 (e.g. 512M, 1.5G or 200%)"
+    echo "$_n"
+}
+[ -z "$ZRAM" ] || [ -z "$ZSWAP" ] || die "--zram or --zswap, not both"
+[ -z "$ZRAM" ] || ZRAM=$(size "$ZRAM" %) || exit 1
+[ -z "$ZSWAP" ] || ZSWAP=$(size "$ZSWAP") || exit 1
 
 # SHA-512 crypt: only the hash is kept
 hash_pw() {
@@ -71,8 +88,12 @@ PASSWORD=
 
 [ -n "$USE_UEFI" ] || { [ -d /sys/firmware/efi/efivars ] && USE_UEFI=1 || USE_UEFI=0; }
 
-# barrier=0 while installing, back on before the final sync
-MOUNT_OPTS=noatime,errors=remount-ro
+# write barriers off while installing, back on before the final sync
+if [ "$BTRFS" = 1 ]; then
+    FSTYPE=btrfs FSCK_PASS=0 MOUNT_OPTS=compress=zstd,noatime,space_cache=v2,discard=async NOBARRIER=nobarrier BARRIER=barrier
+else
+    FSTYPE=ext4 FSCK_PASS=1 MOUNT_OPTS=noatime,errors=remount-ro NOBARRIER=barrier=0 BARRIER=barrier=1
+fi
 
 [ "$NET_MODE" = 1 ] && USE_STATIC=0 || USE_STATIC=1
 
@@ -90,7 +111,7 @@ fi
 # a live system (Finnix) may fail on packages nori never uses: go on if its tools are there
 apt_install() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" && return 0
-    for _c in debootstrap parted wipefs blkid mkfs.fat mkfs.ext4 zstd; do
+    for _c in debootstrap parted wipefs blkid mkfs.fat "mkfs.$FSTYPE" zstd; do
         command -v "$_c" >/dev/null 2>&1 || {
             echo "apt-get failed and $_c is missing. Nothing was changed." >&2
             exit 1
@@ -100,6 +121,7 @@ apt_install() {
 }
 
 prepare_host() {
+    _fs=; [ "$BTRFS" = 0 ] || { _fs=btrfs-progs; modprobe btrfs 2>/dev/null || true; }
     . /etc/os-release 2>/dev/null || true
     HOST_OS=${ID:-}
     case "$HOST_OS" in
@@ -109,11 +131,11 @@ prepare_host() {
     case "$HOST_OS" in
         alpine)
             [ "$USE_UEFI" = 0 ] || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
-            apk add -q $([ "$RESUME" = 1 ] || echo --no-cache) util-linux debootstrap e2fsprogs parted \
+            apk add -q $([ "$RESUME" = 1 ] || echo --no-cache) util-linux debootstrap e2fsprogs $_fs parted \
                 e2fsprogs-extra zstd dosfstools curl gpgv ;;
         debian|ubuntu)
             apt-get update -q
-            apt_install util-linux debootstrap parted e2fsprogs zstd dosfstools curl gpgv xz-utils ;;
+            apt_install util-linux debootstrap parted e2fsprogs $_fs zstd dosfstools curl gpgv xz-utils ;;
         *)
             echo "Unsupported host OS: ${ID:-unknown}" >&2; exit 1 ;;
     esac
@@ -157,30 +179,37 @@ settle() {
 }
 
 make_root_fs() {
-    mkfs.ext4 -F -m 0 -i 8192 -L root "$PART_ROOT"
+    if [ "$BTRFS" = 1 ]; then
+        mkfs.btrfs -f -L root -M "$PART_ROOT"
+        btrfs device scan --forget 2>/dev/null || true
+        btrfs device scan 2>/dev/null || true
+    else
+        mkfs.ext4 -F -m 0 -i 8192 -L root "$PART_ROOT"
+    fi
     settle
 }
 
 partition_and_mount() {
     wipefs -a "$DISK" 2>/dev/null || true
+    [ "$BTRFS" = 0 ] || btrfs device scan --forget 2>/dev/null || true
 
     if [ "$USE_UEFI" = 1 ]; then
         parted -s "$DISK" mklabel gpt \
             mkpart ESP fat16 1MiB 9MiB set 1 esp on \
-            mkpart primary ext4 9MiB 100%
+            mkpart primary "$FSTYPE" 9MiB 100%
         settle
         wipefs -a "$PART_EFI" "$PART_ROOT" 2>/dev/null || true
         mkfs.fat -n ESP "$PART_EFI"
         make_root_fs
-        mount -o "$MOUNT_OPTS,barrier=0" "$PART_ROOT" /mnt
+        mount -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
         mkdir -p /mnt/boot/efi
         mount "$PART_EFI" /mnt/boot/efi
     else
-        parted -s "$DISK" mklabel msdos mkpart primary ext4 1MiB 100% set 1 boot on
+        parted -s "$DISK" mklabel msdos mkpart primary "$FSTYPE" 1MiB 100% set 1 boot on
         settle
         wipefs -a "$PART_ROOT" 2>/dev/null || true
         make_root_fs
-        mount -o "$MOUNT_OPTS,barrier=0" "$PART_ROOT" /mnt
+        mount -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
     fi
 }
 
@@ -328,8 +357,11 @@ apt_get() { DEBIAN_FRONTEND=noninteractive chroot /mnt apt-get -q -y "$@"; }
 
 set_target_pkgs() {
     if [ "$USE_UEFI" = 1 ]; then GRUB_PKGS="grub-efi-amd64-signed shim-signed efibootmgr"; else GRUB_PKGS=grub-pc; fi
+    # the cloud kernel is built without zswap
+    _k=linux-image-cloud-amd64; [ -z "$ZSWAP" ] || _k=linux-image-amd64
+    _x=; [ "$BTRFS" = 0 ] || _x=btrfs-progs; [ -z "$ZRAM" ] || _x="$_x zram-tools"
     TARGET_PKGS="systemd systemd-sysv dbus iproute2 ca-certificates e2fsprogs nano vim-tiny curl wget nftables sudo
-        linux-image-cloud-amd64 openssh-server cron iputils-ping zip unzip systemd-timesyncd
+        $_k openssh-server cron iputils-ping zip unzip rsync fuse3 systemd-timesyncd $_x
         netbase xz-utils less logrotate libpam-systemd psmisc lsof traceroute bzip2 bash-completion $GRUB_PKGS"
 }
 
@@ -370,10 +402,10 @@ configure_system() {
     ROOT_SPEC=$(fs_spec "$PART_ROOT" root)
     if [ "$USE_UEFI" = 1 ]; then
         EFI_SPEC=$(fs_spec "$PART_EFI" ESP)
-        printf "%s\t/\t\text4\t%s\t0 1\n%s\t/boot/efi\tvfat\tdefaults,noatime\t0 2\n" \
-            "$ROOT_SPEC" "$MOUNT_OPTS" "$EFI_SPEC" > /mnt/etc/fstab
+        printf "%s\t/\t\t%s\t%s\t0 %s\n%s\t/boot/efi\tvfat\tdefaults,noatime\t0 2\n" \
+            "$ROOT_SPEC" "$FSTYPE" "$MOUNT_OPTS" "$FSCK_PASS" "$EFI_SPEC" > /mnt/etc/fstab
     else
-        printf "%s\t/\text4\t%s\t0 1\n" "$ROOT_SPEC" "$MOUNT_OPTS" > /mnt/etc/fstab
+        printf "%s\t/\t%s\t%s\t0 %s\n" "$ROOT_SPEC" "$FSTYPE" "$MOUNT_OPTS" "$FSCK_PASS" > /mnt/etc/fstab
     fi
 
     # Google, then Cloudflare; IPv6 first without IPv4 (glibc reads three)
@@ -390,6 +422,8 @@ configure_system() {
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
+    [ -z "$ZRAM$ZSWAP" ] || printf 'vm.swappiness=180\nvm.watermark_boost_factor=0\nvm.page-cluster=0\nvm.extfrag_threshold=0\n' \
+        >> /mnt/etc/sysctl.d/99-sysctl.conf
     printf "[Journal]\nSystemMaxUse=32M\nRuntimeMaxUse=32M\n" \
         > /mnt/etc/systemd/journald.conf.d/size.conf
 
@@ -458,7 +492,7 @@ configure_bootloader() {
 GRUB_DEFAULT=0
 GRUB_TIMEOUT=1
 GRUB_DISTRIBUTOR="Debian"
-GRUB_CMDLINE_LINUX_DEFAULT="quiet"
+GRUB_CMDLINE_LINUX_DEFAULT="quiet transparent_hugepage=never"
 GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200"
 GRUB_TERMINAL="serial console"
 GRUB_SERIAL_COMMAND="serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1"
@@ -475,11 +509,94 @@ EOF
     chroot /mnt update-grub
 }
 
+# zram: a zstd device of --zram MB, or a percentage of the RAM
+configure_zram() {
+    case $ZRAM in
+        *%) _s="s/^PERCENT=.*/PERCENT=${ZRAM%?}/" ;;
+        *) _s="s/^PERCENT=/#PERCENT=/; s/^SIZE=.*/SIZE=$ZRAM/" ;;
+    esac
+    sed -i "s/^ALGO=.*/ALGO=zstd/; $_s" /mnt/etc/default/zramswap
+}
+
+# zswap compresses pages in RAM and needs a real swap device behind it: a sparse image, /swap.img, on a loop
+# device. Only the pages zswap writes out take disk space: the image is discarded once at swapon, and freed slots
+# are not punched back out (punching holes during reclaim froze btrfs nodes), so it grows to its peak use until
+# the next boot. Every page zswap holds reserves a slot there, so the image size caps how much it can hold.
+configure_zswap() {
+    # no copy-on-write (and so no compression) on btrfs; the flag only takes on an empty file
+    : > /mnt/swap.img
+    chmod 600 /mnt/swap.img
+    [ "$BTRFS" = 0 ] || chroot /mnt chattr +C /swap.img || true
+    truncate -s "${ZSWAP}M" /mnt/swap.img
+    # mkswap warns that the image has holes: it's sparse on purpose
+    chroot /mnt mkswap /swap.img > /dev/null 2>&1 || {
+        echo "Warning: mkswap failed, skipping the swap image and zswap." >&2
+        rm -f /mnt/swap.img
+        return 0
+    }
+    mkdir -p /mnt/usr/local/sbin
+    cat > /mnt/usr/local/sbin/loopswap << 'EOF'
+#!/bin/sh
+# Sparse, loop-backed swap device used as zswap backing store.
+# Only pages zswap cannot keep in RAM consume disk space; the image is discarded once at swapon, and freed slots are not punched back out (punching holes during reclaim froze btrfs nodes).
+IMG=/swap.img
+PRIO=20
+find_dev() { losetup --list --noheadings --output NAME --associated "$IMG" | head -n1; }
+case "$1" in
+start)
+  dev=$(find_dev)
+  [ -n "$dev" ] || dev=$(losetup --find --show --direct-io=on "$IMG") || exit 1
+  swapon --show=NAME --noheadings | grep -qx "$dev" || swapon --discard=once -p "$PRIO" "$dev"
+  ;;
+stop)
+  for dev in $(losetup --list --noheadings --output NAME --associated "$IMG"); do
+    swapoff "$dev" 2>/dev/null
+    losetup -d "$dev" 2>/dev/null
+  done
+  exit 0
+  ;;
+*) echo "usage: $0 start|stop" >&2; exit 2 ;;
+esac
+EOF
+    chmod 755 /mnt/usr/local/sbin/loopswap
+    # only / read-write and the loop module: ordered after local-fs.target it would make a cycle (tmp.mount is
+    # ordered after swap.target) and systemd would drop it at every boot
+    cat > /mnt/etc/systemd/system/loopswap.service << 'EOF'
+[Unit]
+Description=Sparse loop-backed swap (zswap backing store)
+DefaultDependencies=no
+RequiresMountsFor=/swap.img
+Wants=modprobe@loop.service
+After=systemd-remount-fs.service modprobe@loop.service
+Before=swap.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/loopswap start
+ExecStop=/usr/local/sbin/loopswap stop
+
+[Install]
+WantedBy=swap.target
+EOF
+    chroot /mnt systemctl enable loopswap.service
+    mkdir -p /mnt/etc/default/grub.d /mnt/etc/tmpfiles.d
+    printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT zswap.enabled=1 zswap.zpool=zsmalloc zswap.max_pool_percent=25 zswap.shrinker_enabled=0"\n' \
+        > /mnt/etc/default/grub.d/95-zswap.cfg
+    # zstd is a module, not ready when zswap starts at boot: switched to once it is
+    printf "w /sys/module/zswap/parameters/compressor - - - - zstd\n" > /mnt/etc/tmpfiles.d/zswap-compressor.conf
+}
+
+configure_swap() {
+    if [ -n "$ZRAM" ]; then configure_zram; elif [ -n "$ZSWAP" ]; then configure_zswap; fi
+}
+
 cleanup() {
     DEBIAN_FRONTEND=noninteractive chroot /mnt apt-get clean
     for d in locale doc man info; do rm -rf "/mnt/usr/share/$d"/*; done
     rm -rf /mnt/var/lib/apt/lists/* /mnt/etc/dpkg/dpkg.cfg.d/02nori-unsafe-io /mnt/etc/apt/apt.conf.d/99zz-nori
-    mount -o remount,barrier=1 /mnt
+    mount -o "remount,$BARRIER" /mnt
     sync
 }
 
@@ -599,7 +716,7 @@ takeover() {
         (cd "$MD/kernel" && rm -rf sound drivers/gpu drivers/media drivers/infiniband drivers/bluetooth net/bluetooth net/wireless drivers/net/wireless)
         mv "$MD" "$S/lib/modules/"
     else
-        (cd "$MD" && awk -v w=" $(cut -d' ' -f1 /proc/modules | tr '\n' ' ') ext4 vfat af_packet loop efivarfs " '
+        (cd "$MD" && awk -v w=" $(cut -d' ' -f1 /proc/modules | tr '\n' ' ') ext4 vfat af_packet loop efivarfs $([ "$BTRFS" = 0 ] || echo btrfs) " '
             {n = $1; sub(/:$/, "", n); sub(/.*\//, "", n); sub(/\.ko.*/, "", n); gsub(/-/, "_", n)}
             index(w, " " n " ") || $1 ~ /^kernel\/(crypto|lib|fs\/nls|arch\/[^\/]*\/crypto)\// {for (i = 1; i <= NF; i++) {sub(/:$/, "", $i); print $i}}' modules.dep
             ls modules.order modules.builtin modules.builtin.modinfo 2>/dev/null) | sort -u |
@@ -612,7 +729,8 @@ takeover() {
     TTY=ttyS0
     printf '#!/bin/busybox sh\n/bin/busybox mount -t proc proc /proc\n/bin/busybox --install -s\nexec /bin/busybox init\n' > "$S/init"
     printf '::sysinit:/etc/rescue.rc\n::respawn:/usr/sbin/sshd -D\ntty1::respawn:/sbin/getty 38400 tty1\n%s::respawn:/sbin/getty -L 115200 %s vt100\n::ctrlaltdel:/sbin/reboot\n::shutdown:/bin/sync\n' "$TTY" "$TTY" > "$S/etc/inittab"
-    printf "MAC='%s' MTU='%s' A4='%s' V4='%s' A6='%s' V6='%s' NM='%s'\n" "$MAC" "$MTU" "$A4" "$V4" "$A6" "$V6" "$NM" > "$S/etc/rescue.net"
+    printf "MAC='%s' MTU='%s' A4='%s' V4='%s' A6='%s' V6='%s' NM='%s' FSM='%s'\n" "$MAC" "$MTU" "$A4" "$V4" "$A6" "$V6" "$NM" \
+        "$([ "$BTRFS" = 0 ] || echo btrfs)" > "$S/etc/rescue.net"
     cat > "$S/etc/rescue.rc" <<'RC'
 #!/bin/sh
 mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev 2>/dev/null
@@ -626,7 +744,7 @@ D=; nic || {                            # else all drivers, and the MAC: 3 s, 0.
   coldplug; coldplug; t=30
   until nic; do [ "$(ls /sys/class/net | wc -l)" -lt 2 ] || [ $t -le 5 ] || t=5; t=$((t - 1)); [ $t -gt 0 ] || break; sleep 0.1; done
 }
-(coldplug; coldplug; modprobe -aq ext4 vfat) &   # the rest in the background
+(coldplug; coldplug; modprobe -aq ext4 vfat $FSM) &   # the rest in the background
 ip link set lo up
 if [ -n "$D" ]; then
   ip link set "$D" mtu "$MTU" up
@@ -655,7 +773,7 @@ RC
         "${PORT:-22}" "$_l" "$_w" > "$S/etc/ssh/sshd_config"
     rm -f "$S/dev/console"; mknod -m 600 "$S/dev/console" c 5 1
     cp "$0" "$S/root/nori.sh"
-    for v in SSH_KEY PW_HASH NET_MODE TZ_NAME CN DISK USE_UEFI; do
+    for v in SSH_KEY PW_HASH NET_MODE TZ_NAME CN BTRFS ZRAM ZSWAP DISK USE_UEFI; do
         eval "_v=\${$v:-}"; printf '%s=%s\n' "$v" "$(q "$_v")"
     done > "$S/root/nori.env"
 
@@ -730,6 +848,7 @@ configure_system
 configure_ssh
 configure_network
 configure_time
+configure_swap
 build_initramfs & IRPID=$!
 configure_bootloader
 cleanup
