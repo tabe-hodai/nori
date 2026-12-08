@@ -38,6 +38,13 @@ done
 [ "$RESUME" = 0 ] || . /root/nori.env
 # --cn: mainland China mirrors, as dl-cdn.alpinelinux.org and deb.debian.org are often cut off from there
 [ "$CN" = 0 ] || { MIRROR=http://mirrors.aliyun.com/debian; ALPINE=https://mirrors.aliyun.com/alpine/latest-stable; }
+# Debian's arch, GRUB's EFI target, the kexec_file_load and reboot syscalls, the serial console (arm64: PL011 if there)
+ARCH=$(uname -m) TTY=ttyS0
+case $ARCH in
+    x86_64) DARCH=amd64 EFI_T=x86_64-efi NR_KF=320 NR_RB=169 ;;
+    aarch64) DARCH=arm64 EFI_T=arm64-efi NR_KF=294 NR_RB=142; [ ! -e /sys/class/tty/ttyAMA0 ] || TTY=ttyAMA0 ;;
+    *) die "x86_64 or arm64 only" ;;
+esac
 
 # SIZE: 512, 512M, 1.5G or 200% of the RAM, in MB; with % as $2, a percentage stays one (zram's follows the RAM)
 size() {
@@ -87,6 +94,7 @@ PASSWORD=
 [ -n "$SSH_KEY$PW_HASH" ] || usage
 
 [ -n "$USE_UEFI" ] || { [ -d /sys/firmware/efi/efivars ] && USE_UEFI=1 || USE_UEFI=0; }
+[ "$DARCH" = amd64 ] || [ "$USE_UEFI" = 1 ] || die "arm64 needs UEFI"
 
 # write barriers off while installing, back on before the final sync
 if [ "$BTRFS" = 1 ]; then
@@ -266,22 +274,22 @@ PL
 fast_mirror() {
     command -v perl >/dev/null && command -v gpgv >/dev/null && command -v xzcat >/dev/null || return 1
     _l=/mnt/var/lib/apt/lists/$(echo "${MIRROR#*://}" | tr / _)_dists_${SUITE}
-    _d=$F/dists/$SUITE/main/binary-amd64
+    _d=$F/dists/$SUITE/main/binary-$DARCH
     mkdir -p "$_d" /mnt/var/lib/apt/lists /mnt/var/cache/apt/archives
     [ -z "$IPID" ] || wait "$IPID" || true
     for _i in 1 2; do
         [ "$_i" = 1 ] && [ -s "$I/P.xz" ] && mv "$I/InRelease" "$I/P.xz" "$F/" || {
             curl -fsS -o "$F/InRelease" "$MIRROR/dists/$SUITE/InRelease" &&
-                curl -fsS -o "$F/P.xz" "$MIRROR/dists/$SUITE/main/binary-amd64/Packages.xz" || return 1; }
+                curl -fsS -o "$F/P.xz" "$MIRROR/dists/$SUITE/main/binary-$DARCH/Packages.xz" || return 1; }
         gpgv -q --keyring /usr/share/keyrings/debian-archive-keyring.gpg --output - "$F/InRelease" > "$F/Release" 2>/dev/null &&
-            _h=$(awk '/^SHA256:/ {f = 1; next} /^[^ ]/ {f = 0} f && $3 == "main/binary-amd64/Packages.xz" {print $1}' "$F/Release") &&
+            _h=$(awk -v p="main/binary-$DARCH/Packages.xz" '/^SHA256:/ {f = 1; next} /^[^ ]/ {f = 0} f && $3 == p {print $1}' "$F/Release") &&
             [ -n "$_h" ] && [ "$(sha256sum < "$F/P.xz" | cut -c1-64)" = "$_h" ] && break
         [ "$_i" = 1 ] || return 1
     done
     rm -rf "$I"
     xzcat "$F/P.xz" > "$F/Packages" && closure "$F/Packages" "$_d" apt "$TARGET_PKGS" || return 1
-    printf 'Suite: %s\nCodename: %s\nArchitectures: amd64\nComponents: main\nSHA256:\n %s %s main/binary-amd64/Packages\n' \
-        "$SUITE" "$SUITE" "$(sha256sum < "$_d/Packages" | cut -c1-64)" "$(wc -c < "$_d/Packages")" > "$F/dists/$SUITE/Release"
+    printf 'Suite: %s\nCodename: %s\nArchitectures: %s\nComponents: main\nSHA256:\n %s %s main/binary-%s/Packages\n' \
+        "$SUITE" "$SUITE" "$DARCH" "$(sha256sum < "$_d/Packages" | cut -c1-64)" "$(wc -c < "$_d/Packages")" "$DARCH" > "$F/dists/$SUITE/Release"
     # A into the mirror, B into apt's cache
     awk -v m="$MIRROR" -v f="$F" '{
         o = $1 == "A" ? f "/" $5 : "/mnt/var/cache/apt/archives/" $2 "_" $3 "_" $4 ".deb"; sub(/:/, "%3a", o)
@@ -296,7 +304,7 @@ fast_mirror() {
     _get B > "$F/B.log" 2>&1 &
     BPID=$!
     # apt reads the cut-down index too (apt-get update if it falls short)
-    cp "$_d/Packages" "${_l}_main_binary-amd64_Packages" && cp "$F/InRelease" "${_l}_InRelease" && rm -f "$F/Packages"
+    cp "$_d/Packages" "${_l}_main_binary-${DARCH}_Packages" && cp "$F/InRelease" "${_l}_InRelease" && rm -f "$F/Packages"
 }
 
 # no fsync per file (until cleanup) and no docs
@@ -309,7 +317,7 @@ dpkg_cfg() {
 bootstrap_debian() {
     dpkg_cfg
     F=/mnt/var/cache/nori BPID=
-    if fast_mirror && debootstrap --no-check-gpg --arch=amd64 --variant=minbase "$SUITE" /mnt "file://$F"; then
+    if fast_mirror && debootstrap --no-check-gpg --arch="$DARCH" --variant=minbase "$SUITE" /mnt "file://$F"; then
         rm -f /mnt/var/lib/apt/lists/_mnt_*
     else   # plain debootstrap on a clean filesystem
         echo "nori: the fast path failed; starting over with plain debootstrap" >&2
@@ -318,7 +326,7 @@ bootstrap_debian() {
         for _m in $(awk '$2 ~ "^/mnt(/|$)" {print $2}' /proc/mounts | sort -r); do umount "$_m"; done
         partition_and_mount
         dpkg_cfg
-        debootstrap --arch=amd64 --variant=minbase "$SUITE" /mnt "$MIRROR"
+        debootstrap --arch="$DARCH" --variant=minbase "$SUITE" /mnt "$MIRROR"
     fi
     # the old host keys, so the fingerprint stays
     [ "$RESUME" = 0 ] || { mkdir -p /mnt/etc/ssh; cp -p /etc/ssh/ssh_host_*key* /mnt/etc/ssh/ 2>/dev/null || true; }
@@ -356,9 +364,9 @@ EOF
 apt_get() { DEBIAN_FRONTEND=noninteractive chroot /mnt apt-get -q -y "$@"; }
 
 set_target_pkgs() {
-    if [ "$USE_UEFI" = 1 ]; then GRUB_PKGS="grub-efi-amd64-signed shim-signed efibootmgr"; else GRUB_PKGS=grub-pc; fi
+    if [ "$USE_UEFI" = 1 ]; then GRUB_PKGS="grub-efi-$DARCH-signed shim-signed efibootmgr"; else GRUB_PKGS=grub-pc; fi
     # the cloud kernel is built without zswap
-    _k=linux-image-cloud-amd64; [ -z "$ZSWAP" ] || _k=linux-image-amd64
+    _k=linux-image-cloud-$DARCH; [ -z "$ZSWAP" ] || _k=linux-image-$DARCH
     _x=; [ "$BTRFS" = 0 ] || _x=btrfs-progs; [ -z "$ZRAM" ] || _x="$_x zram-tools"
     TARGET_PKGS="systemd systemd-sysv dbus iproute2 ca-certificates e2fsprogs nano vim-tiny curl wget nftables sudo
         $_k openssh-server cron iputils-ping zip unzip rsync fuse3 systemd-timesyncd $_x
@@ -488,17 +496,21 @@ configure_time() {
 }
 
 configure_bootloader() {
-    cat > /mnt/etc/default/grub << 'EOF'
+    cat > /mnt/etc/default/grub << EOF
 GRUB_DEFAULT=0
 GRUB_TIMEOUT=1
 GRUB_DISTRIBUTOR="Debian"
 GRUB_CMDLINE_LINUX_DEFAULT="quiet transparent_hugepage=never"
-GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200"
-GRUB_TERMINAL="serial console"
-GRUB_SERIAL_COMMAND="serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1"
+GRUB_CMDLINE_LINUX="console=tty0 console=$TTY,115200"
 EOF
+    # arm64's GRUB has no COM port: the firmware's console, which the providers send to the serial one too
+    if [ "$DARCH" = amd64 ]; then
+        printf 'GRUB_TERMINAL="serial console"\nGRUB_SERIAL_COMMAND="serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1"\n'
+    else
+        echo GRUB_TERMINAL=console
+    fi >> /mnt/etc/default/grub
     if [ "$USE_UEFI" = 1 ]; then
-        chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot/efi \
+        chroot /mnt grub-install --target="$EFI_T" --efi-directory=/boot/efi \
             --bootloader-id=debian --removable
     else
         chroot /mnt grub-install "$DISK"
@@ -622,15 +634,15 @@ stop_all() {
     sync
 }
 
-# kexec into the new system (perl, or kexec-tools on Alpine's kernel), else reboot
+# kexec into the new system (perl, or kexec-tools on Alpine's kernel and on arm64), else reboot
 start_new_system() {
     _k=$(cd /mnt/boot && ls vmlinuz-* 2>/dev/null | tail -n1)
     _c=$(awk '$1 == "linux" {for (i = 3; i <= NF; i++) printf "%s ", $i; exit}' /mnt/boot/grub/grub.cfg 2>/dev/null || true)
     if [ -n "$_k" ] && [ -n "$_c" ] &&
         [ "$(cat /proc/sys/kernel/kexec_load_disabled 2>/dev/null || echo 1)" = 0 ] &&
-        { chroot /mnt perl -e 'open(K, "<", $ARGV[0]) && open(I, "<", $ARGV[1]) or die "$!\n";
-            syscall(320, fileno(K), fileno(I), length($ARGV[2]) + 1, $ARGV[2], 0) == 0 or die "kexec: $!\n"' \
-            "/boot/$_k" "/boot/initrd.img-${_k#vmlinuz-}" "$_c" ||
+        { chroot /mnt perl -e '$n = shift; open(K, "<", $ARGV[0]) && open(I, "<", $ARGV[1]) or die "$!\n";
+            syscall($n, fileno(K), fileno(I), length($ARGV[2]) + 1, $ARGV[2], 0) == 0 or die "kexec: $!\n"' \
+            "$NR_KF" "/boot/$_k" "/boot/initrd.img-${_k#vmlinuz-}" "$_c" ||
           { command -v kexec >/dev/null && kexec -l "/mnt/boot/$_k" --initrd="/mnt/boot/initrd.img-${_k#vmlinuz-}" --command-line="$_c"; }; }; then
         step "done: starting the new system (kexec)"
         [ "$RESUME" = 0 ] || cp /var/log/nori.log /mnt/var/log/nori.log 2>/dev/null || true
@@ -639,7 +651,7 @@ start_new_system() {
         done
         mount -o remount,ro /mnt 2>/dev/null || true
         stop_all
-        chroot /mnt perl -e 'syscall(169, 0xfee1dead, 672274793, 0x45584543, 0)' || true
+        chroot /mnt perl -e 'syscall(shift, 0xfee1dead, 672274793, 0x45584543, 0)' "$NR_RB" || true
     fi
     step "done: rebooting"
     [ "$RESUME" = 0 ] || cp /var/log/nori.log /mnt/var/log/nori.log 2>/dev/null || true
@@ -655,7 +667,6 @@ start_new_system() {
 q() { printf "'"; printf '%s' "$1" | sed "s/'/'\\\\''/g"; printf "'"; }
 takeover() {
     [ "$(id -u)" = 0 ] || die "run it as root"
-    [ "$(uname -m)" = x86_64 ] || die "x86_64 only"
     [ -f "$0" ] || die "run it from a file: sh nori.sh ..."
     W=/var/tmp/nori B=/boot/nori KR=$(uname -r) FLAVOR= KX=1 KT=0
     S=$W/root
@@ -673,8 +684,8 @@ takeover() {
         [ -f "$f" ] && grep -qaF "$KR (" "$f" && { KI=$f; break; }; done
     [ -n "$KI" ] || FLAVOR=virt
     [ "$(cat /proc/sys/kernel/kexec_load_disabled 2>/dev/null || echo 1)" = 0 ] || KX=0
-    # kexec-tools unless perl and kexec_file_load can do both jumps
-    { [ -z "$FLAVOR" ] && command -v perl >/dev/null &&
+    # kexec-tools unless perl and kexec_file_load can do both jumps; always on arm64 (Debian's and Alpine's have none)
+    { [ "$DARCH" = amd64 ] && [ -z "$FLAVOR" ] && command -v perl >/dev/null &&
         cat "/boot/config-$KR" "/boot/config-${KR##*-}" 2>/dev/null | grep -q '^CONFIG_KEXEC_FILE=y'; } || KT=1
     r=$(ip -4 route show default 2>/dev/null | head -n1); [ -n "$r" ] || r=$(ip -6 route show default 2>/dev/null | head -n1)
     D=$(echo "$r" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
@@ -695,11 +706,11 @@ takeover() {
     step "building the rescue system"
     mkdir -p "$S"
     trap unstage EXIT
-    get "$ALPINE/releases/x86_64/latest-releases.yaml" "$W/rel"
+    get "$ALPINE/releases/$ARCH/latest-releases.yaml" "$W/rel"
     R=$(awk '$1 == "-" {if (f == "alpine-minirootfs") print n, h; f = n = h = ""} $1 == "flavor:" {f = $2} $1 == "file:" {n = $2}
         $1 == "sha256:" {h = $2} END {if (f == "alpine-minirootfs") print n, h}' "$W/rel" | head -n1)
     [ -n "$R" ] || die "no Alpine minirootfs at $ALPINE"
-    get "$ALPINE/releases/x86_64/${R% *}" "$W/root.tgz"
+    get "$ALPINE/releases/$ARCH/${R% *}" "$W/root.tgz"
     [ "$(sha256sum "$W/root.tgz" | cut -d' ' -f1)" = "${R#* }" ] || die "${R% *}: bad checksum"
     tar -xzf "$W/root.tgz" -C "$S"; rm -f "$W/root.tgz" "$W/rel"
     printf '%s/main\n' "$ALPINE" > "$S/etc/apk/repositories"
@@ -726,7 +737,6 @@ takeover() {
     umount "$S/proc"
     chroot "$S" /bin/sh -c 'for c in sshd ip modprobe; do command -v $c >/dev/null || { echo "nori: the rescue lacks $c" >&2; exit 1; }; done' || exit 1
 
-    TTY=ttyS0
     printf '#!/bin/busybox sh\n/bin/busybox mount -t proc proc /proc\n/bin/busybox --install -s\nexec /bin/busybox init\n' > "$S/init"
     printf '::sysinit:/etc/rescue.rc\n::respawn:/usr/sbin/sshd -D\ntty1::respawn:/sbin/getty 38400 tty1\n%s::respawn:/sbin/getty -L 115200 %s vt100\n::ctrlaltdel:/sbin/reboot\n::shutdown:/bin/sync\n' "$TTY" "$TTY" > "$S/etc/inittab"
     printf "MAC='%s' MTU='%s' A4='%s' V4='%s' A6='%s' V6='%s' NM='%s' FSM='%s'\n" "$MAC" "$MTU" "$A4" "$V4" "$A6" "$V6" "$NM" \
@@ -785,11 +795,11 @@ RC
     CMD="rdinit=/init console=$TTY,115200 console=tty0 panic=10 quiet"   # tty0 last: the provider's web console
     [ "$KT" = 0 ] || CMD="$CMD kexec_load_disabled=0"   # Alpine's kernel: kexec on
     # the rescue's kexec-tools, run by its musl loader
-    kx() { "$S/lib/ld-musl-x86_64.so.1" --library-path "$S/lib:$S/usr/lib" "$(ls "$S/usr/sbin/kexec" "$S/sbin/kexec" 2>/dev/null | head -n1)" "$@"; }
+    kx() { "$S/lib/ld-musl-$ARCH.so.1" --library-path "$S/lib:$S/usr/lib" "$(ls "$S/usr/sbin/kexec" "$S/sbin/kexec" 2>/dev/null | head -n1)" "$@"; }
     if [ "$KX" = 1 ]; then
         if [ "$KT" = 0 ]; then
-            perl -e 'open(K, "<", $ARGV[0]) && open(I, "<", $ARGV[1]) or die "$!\n";
-                syscall(320, fileno(K), fileno(I), length($ARGV[2]) + 1, $ARGV[2], 0) == 0 or die "$!\n"' "$KI" "$W/initrd" "$CMD"
+            perl -e '$n = shift; open(K, "<", $ARGV[0]) && open(I, "<", $ARGV[1]) or die "$!\n";
+                syscall($n, fileno(K), fileno(I), length($ARGV[2]) + 1, $ARGV[2], 0) == 0 or die "$!\n"' "$NR_KF" "$KI" "$W/initrd" "$CMD"
         else kx -l "$KI" --initrd="$W/initrd" --command-line="$CMD"; fi ||
             { KX=0; echo "nori: kexec could not load the rescue; going through the firmware" >&2; }
     fi
@@ -817,7 +827,7 @@ RC
     trap - EXIT
     step "switching to the rescue: ssh in again in a few seconds and tail -f /var/log/nori.log"
     stop_all
-    [ "$KX" = 0 ] || if [ "$KT" = 0 ]; then perl -e 'syscall(169, 0xfee1dead, 672274793, 0x45584543, 0)'; else kx -e; fi || true
+    [ "$KX" = 0 ] || if [ "$KT" = 0 ]; then perl -e 'syscall(shift, 0xfee1dead, 672274793, 0x45584543, 0)' "$NR_RB"; else kx -e; fi || true
     unstage
     echo b > /proc/sysrq-trigger || reboot -f
 }
@@ -836,7 +846,7 @@ step "installing to $DISK"
 # the rescue fetches the index while the tools install
 I=/tmp/nori-index IPID=
 [ "$RESUME" = 0 ] || { rm -rf "$I"; mkdir -p "$I"; { wget -q -O "$I/InRelease" "$MIRROR/dists/$SUITE/InRelease" &&
-    wget -q -O "$I/P.xz" "$MIRROR/dists/$SUITE/main/binary-amd64/Packages.xz"; } >/dev/null 2>&1 & IPID=$!; }
+    wget -q -O "$I/P.xz" "$MIRROR/dists/$SUITE/main/binary-$DARCH/Packages.xz"; } >/dev/null 2>&1 & IPID=$!; }
 prepare_host
 [ "$USE_STATIC" = 1 ] && detect_network || true
 step "partitioning $DISK"; partition_and_mount
