@@ -60,6 +60,8 @@ size() {
 [ -z "$ZRAM" ] || [ -z "$ZSWAP" ] || die "--zram or --zswap, not both"
 [ -z "$ZRAM" ] || ZRAM=$(size "$ZRAM" %) || exit 1
 [ -z "$ZSWAP" ] || ZSWAP=$(size "$ZSWAP") || exit 1
+# zswap's swap: on btrfs a partition of that size, on ext4 a sparse image
+SWAP_MB=0; [ "$BTRFS" = 0 ] || [ -z "$ZSWAP" ] || SWAP_MB=$ZSWAP
 
 # SHA-512 crypt: only the hash is kept
 hash_pw() {
@@ -162,12 +164,11 @@ detect_disk() {
     done
     [ -n "$DISK" ] || { echo "No disk found" >&2; exit 1; }
     case $DISK in *[0-9]) _p=${DISK}p ;; *) _p=$DISK ;; esac
-    if [ "$USE_UEFI" = 1 ]; then
-        PART_EFI="${_p}1"
-        PART_ROOT="${_p}2"
-    else
-        PART_ROOT="${_p}1"
-    fi
+    # the ESP (UEFI), the swap (btrfs + zswap), then / last, so it can grow with the disk
+    _n=1 PART_EFI= PART_SWAP=
+    [ "$USE_UEFI" = 0 ] || { PART_EFI=${_p}1; _n=2; }
+    [ "$SWAP_MB" = 0 ] || { PART_SWAP=$_p$_n; _n=$((_n + 1)); }
+    PART_ROOT=$_p$_n ROOT_N=$_n
 }
 
 detect_network() {
@@ -200,22 +201,26 @@ make_root_fs() {
 partition_and_mount() {
     wipefs -a "$DISK" 2>/dev/null || true
     [ "$BTRFS" = 0 ] || btrfs device scan --forget 2>/dev/null || true
+    # / starts after the ESP and the swap
+    _s=1; [ "$USE_UEFI" = 0 ] || _s=9
+    _r=$((_s + SWAP_MB)) _sw=
+    [ "$SWAP_MB" = 0 ] || _sw="mkpart primary linux-swap ${_s}MiB ${_r}MiB"
 
     if [ "$USE_UEFI" = 1 ]; then
         parted -s "$DISK" mklabel gpt \
-            mkpart ESP fat16 1MiB 9MiB set 1 esp on \
-            mkpart primary "$FSTYPE" 9MiB 100%
+            mkpart ESP fat16 1MiB 9MiB set 1 esp on $_sw \
+            mkpart primary "$FSTYPE" "${_r}MiB" 100%
         settle
-        wipefs -a "$PART_EFI" "$PART_ROOT" 2>/dev/null || true
+        wipefs -a "$PART_EFI" $PART_SWAP "$PART_ROOT" 2>/dev/null || true
         mkfs.fat -n ESP "$PART_EFI"
         make_root_fs
         mount -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
         mkdir -p /mnt/boot/efi
         mount "$PART_EFI" /mnt/boot/efi
     else
-        parted -s "$DISK" mklabel msdos mkpart primary "$FSTYPE" 1MiB 100% set 1 boot on
+        parted -s "$DISK" mklabel msdos $_sw mkpart primary "$FSTYPE" "${_r}MiB" 100% set "$ROOT_N" boot on
         settle
-        wipefs -a "$PART_ROOT" 2>/dev/null || true
+        wipefs -a $PART_SWAP "$PART_ROOT" 2>/dev/null || true
         make_root_fs
         mount -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
     fi
@@ -530,16 +535,35 @@ configure_zram() {
     sed -i "s/^ALGO=.*/ALGO=zstd/; $_s" /mnt/etc/default/zramswap
 }
 
-# zswap compresses pages in RAM and needs a real swap device behind it: a sparse image, /swap.img, on a loop
-# device. Only the pages zswap writes out take disk space: the image is discarded once at swapon, and freed slots
-# are not punched back out (punching holes during reclaim froze btrfs nodes), so it grows to its peak use until
-# the next boot. Every page zswap holds reserves a slot there, so the image size caps how much it can hold.
-configure_zswap() {
-    # no copy-on-write (and so no compression) on btrfs; the flag only takes on an empty file
-    : > /mnt/swap.img
-    chmod 600 /mnt/swap.img
-    [ "$BTRFS" = 0 ] || chroot /mnt chattr +C /swap.img || true
+# zswap compresses pages in RAM and needs a real swap device behind it, for the pages it can't keep. Every page
+# zswap holds reserves a slot there, so the swap's size caps how much it can hold.
+zswap_on() {
+    mkdir -p /mnt/etc/default/grub.d /mnt/etc/tmpfiles.d /mnt/etc/initramfs-tools/conf.d
+    printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT zswap.enabled=1 zswap.zpool=zsmalloc zswap.max_pool_percent=25 zswap.shrinker_enabled=0"\n' \
+        > /mnt/etc/default/grub.d/95-zswap.cfg
+    # zstd is a module, not ready when zswap starts at boot: switched to once it is
+    printf "w /sys/module/zswap/parameters/compressor - - - - zstd\n" > /mnt/etc/tmpfiles.d/zswap-compressor.conf
+    # no resume from hibernation: update-initramfs would take the swap as the resume device, and the loop image's
+    # initramfs would wait 30 s for it at every boot (only systemd sets the loop device up)
+    echo RESUME=none > /mnt/etc/initramfs-tools/conf.d/resume
+}
+
+# btrfs: a swap partition before /, with no filesystem under the swap
+zswap_partition() {
+    chroot /mnt mkswap -L swap "$PART_SWAP" > /dev/null || {
+        echo "Warning: mkswap failed, skipping the swap partition and zswap." >&2
+        return 0
+    }
+    printf '%s\tnone\t\tswap\tsw,discard=once\t0 0\n' "$(fs_spec "$PART_SWAP" swap)" >> /mnt/etc/fstab
+    zswap_on
+}
+
+# ext4: a sparse image, /swap.img, on a loop device. Only the pages zswap writes out take disk space: the image is
+# discarded once at swapon, and freed slots are not punched back out (punching holes during reclaim froze btrfs
+# nodes), so it grows to its peak use until the next boot.
+zswap_image() {
     truncate -s "${ZSWAP}M" /mnt/swap.img
+    chmod 600 /mnt/swap.img
     # mkswap warns that the image has holes: it's sparse on purpose
     chroot /mnt mkswap /swap.img > /dev/null 2>&1 || {
         echo "Warning: mkswap failed, skipping the swap image and zswap." >&2
@@ -593,15 +617,14 @@ ExecStop=/usr/local/sbin/loopswap stop
 WantedBy=swap.target
 EOF
     chroot /mnt systemctl enable loopswap.service
-    mkdir -p /mnt/etc/default/grub.d /mnt/etc/tmpfiles.d
-    printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT zswap.enabled=1 zswap.zpool=zsmalloc zswap.max_pool_percent=25 zswap.shrinker_enabled=0"\n' \
-        > /mnt/etc/default/grub.d/95-zswap.cfg
-    # zstd is a module, not ready when zswap starts at boot: switched to once it is
-    printf "w /sys/module/zswap/parameters/compressor - - - - zstd\n" > /mnt/etc/tmpfiles.d/zswap-compressor.conf
+    zswap_on
 }
 
 configure_swap() {
-    if [ -n "$ZRAM" ]; then configure_zram; elif [ -n "$ZSWAP" ]; then configure_zswap; fi
+    if [ -n "$ZRAM" ]; then configure_zram
+    elif [ -n "$PART_SWAP" ]; then zswap_partition
+    elif [ -n "$ZSWAP" ]; then zswap_image
+    fi
 }
 
 cleanup() {
@@ -837,6 +860,10 @@ case $(awk '$2 == "/" {t = $3} END {print t}' /proc/mounts) in
     *) LIVE=0 ;;
 esac
 detect_disk
+# before anything changes: the swap partition leaves / 1 GB at least
+[ "$SWAP_MB" = 0 ] || [ "$RESUME" = 1 ] ||
+    [ $(( $(cat "/sys/class/block/${DISK##*/}/size") / 2048 - SWAP_MB - 9 )) -ge 1024 ] ||
+    die "--zswap ${SWAP_MB}M leaves less than 1 GB of $DISK for /"
 [ "$LIVE" = 1 ] || takeover
 if [ "$RESUME" = 1 ]; then
     trap '[ $? = 0 ] || echo "nori: FAILED, see /var/log/nori.log; sh /root/nori.sh --resume tries again" > /dev/console' EXIT
