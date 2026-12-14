@@ -1,6 +1,6 @@
 #!/bin/sh
 # nori: install a minimal Debian 13 over this machine, from a rescue system in RAM.
-#   sh nori.sh [--ssh-key KEY] [--password PASS] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap SIZE] [--cn]
+#   sh nori.sh [--ssh-key KEY] [--password PASS] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap SIZE] [--cn]
 set -eu
 
 SUITE=trixie
@@ -8,7 +8,7 @@ MIRROR=http://deb.debian.org/debian
 ALPINE=https://dl-cdn.alpinelinux.org/alpine/latest-stable
 
 usage() {
-    echo "Usage: $0 [--ssh-key <public-key>] [--password <password>] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap SIZE] [--cn]" >&2
+    echo "Usage: $0 [--ssh-key <public-key>] [--password <password>] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap SIZE] [--cn]" >&2
     exit 1
 }
 die() { echo "nori: $*" >&2; exit 1; }
@@ -17,7 +17,7 @@ step() {
     echo "nori: $_t $*"; [ "$RESUME" = 0 ] || echo "nori: $*" > /dev/console 2>/dev/null || true
 }
 
-SSH_KEY= PASSWORD= PW_HASH= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 ZRAM= ZSWAP= DISK= USE_UEFI=
+SSH_KEY= PASSWORD= PW_HASH= SSH_PORT= IFNAME= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 ZRAM= ZSWAP= DISK= USE_UEFI=
 while [ $# -gt 0 ]; do
     case $1 in
         --resume) RESUME=1; shift; continue ;;  # in the rescue
@@ -28,6 +28,8 @@ while [ $# -gt 0 ]; do
     case $1:$2 in
         --ssh-key:?*) SSH_KEY=$2 ;;
         --password:?*) PASSWORD=$2 ;;
+        --ssh-port:?*) SSH_PORT=$2 ;;
+        --ifname:?*) IFNAME=$2 ;;
         --net:dhcp) NET_MODE=1 ;; --net:static) NET_MODE=2 ;;
         --tz:*) TZ_NAME=$2 ;;
         --zram:?*) ZRAM=$2 ;; --zswap:?*) ZSWAP=$2 ;;
@@ -36,6 +38,19 @@ while [ $# -gt 0 ]; do
     shift 2
 done
 [ "$RESUME" = 0 ] || . /root/nori.env
+# --ssh-port: 1 to 65535. --ifname: up to 15 of a-z A-Z 0-9 . _ -, not all digits (systemd's rule, a bit stricter).
+# The characters are spelled out: ranges like a-z follow the locale in some shells.
+_num=0123456789 _ifc=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-
+case $SSH_PORT in
+    "") ;;
+    0*|*[!$_num]*|??????*) die "invalid --ssh-port: $SSH_PORT" ;;
+    *) [ "$SSH_PORT" -le 65535 ] || die "invalid --ssh-port: $SSH_PORT" ;;
+esac
+case $IFNAME in
+    [.-]*|lo|all|default|*[!$_ifc]*|????????????????*) die "invalid --ifname: $IFNAME" ;;
+    ""|*[!$_num]*) ;;
+    *) die "invalid --ifname: $IFNAME" ;;
+esac
 # --cn: mainland China mirrors, as dl-cdn.alpinelinux.org and deb.debian.org are often cut off from there
 [ "$CN" = 0 ] || { MIRROR=http://mirrors.aliyun.com/debian; ALPINE=https://mirrors.aliyun.com/alpine/latest-stable; }
 # Debian's arch, GRUB's EFI target, the kexec_file_load and reboot syscalls, the serial console (arm64: PL011 if there)
@@ -179,6 +194,12 @@ detect_network() {
     IPV6=$(ip -6 -o addr show dev "$ETH" scope global | awk '!/ dynamic /{print $4; exit}')
     [ -n "$IPV6" ] || IPV6=$(ip -6 -o addr show dev "$ETH" scope global | awk '{print $4; exit}')
     GW6=$(ip -6 route show default | awk '$2 == "via" {print $3; exit}')
+}
+
+# --ifname: the MAC of the card with the default route, IPv4's else IPv6's
+nic_mac() {
+    _d=$({ ip -4 route show default; ip -6 route show default; } 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+    NIC_MAC=$(cat "/sys/class/net/${_d:-?}/address" 2>/dev/null) && [ -n "$NIC_MAC" ]
 }
 
 # then up to 3 s for the partitions to appear
@@ -463,7 +484,8 @@ configure_ssh() {
         _l=prohibit-password _w=no
     fi
     mkdir -p /mnt/etc/ssh/sshd_config.d/
-    printf 'PermitRootLogin %s\nPasswordAuthentication %s\n' "$_l" "$_w" > /mnt/etc/ssh/sshd_config.d/99-local.conf
+    { [ "${SSH_PORT:-22}" = 22 ] || printf 'Port %s\n' "$SSH_PORT"
+      printf 'PermitRootLogin %s\nPasswordAuthentication %s\n' "$_l" "$_w"; } > /mnt/etc/ssh/sshd_config.d/99-local.conf
     mkdir -p /mnt/etc/ssh/ssh_config.d/
     cat > /mnt/etc/ssh/ssh_config.d/99-local.conf << 'EOF'
 Host *
@@ -476,9 +498,14 @@ EOF
 
 configure_network() {
     mkdir -p /mnt/etc/systemd/network
+    # --ifname: the card renamed and configured by its MAC, so the network comes up whatever its name
+    # (Type=ether: not the VLANs, bonds and bridges that share the MAC)
+    _m='Name=en*'
+    [ -z "$IFNAME" ] || { _m=$(printf 'MACAddress=%s\nType=ether' "$NIC_MAC")
+        printf '[Match]\n%s\n\n[Link]\nName=%s\n' "$_m" "$IFNAME" > /mnt/etc/systemd/network/10-nori.link; }
     if [ "$USE_STATIC" = 1 ]; then
         {
-            printf "[Match]\nName=en*\n\n[Network]\n"
+            printf '[Match]\n%s\n\n[Network]\n' "$_m"
             [ -z "${IPV4:-}" ] || [ -z "${GW4:-}" ] || printf "Address=%s\n" "$IPV4"
             [ -z "${IPV6:-}" ] || [ -z "${GW6:-}" ] || printf "IPv6AcceptRA=no\nAddress=%s\n" "$IPV6"
             # on-link gateways: also a /32 with a gateway outside it
@@ -487,8 +514,7 @@ configure_network() {
                 printf "\n[Route]\nDestination=%s/128\nScope=link\n\n[Route]\nGateway=%s\nGatewayOnLink=yes\n" "$GW6" "$GW6"
         } > /mnt/etc/systemd/network/20-wired.network
     else
-        printf "[Match]\nName=en*\n\n[Network]\nDHCP=yes\n" \
-            > /mnt/etc/systemd/network/20-wired.network
+        printf '[Match]\n%s\n\n[Network]\nDHCP=yes\n' "$_m" > /mnt/etc/systemd/network/20-wired.network
     fi
     chroot /mnt systemctl enable systemd-networkd
 }
@@ -724,6 +750,7 @@ takeover() {
     while [ "${#p}" -gt 12 ]; do [ ! -e "$p/driver/module" ] || { m=$(readlink -f "$p/driver/module"); NM="${m##*/} $NM"; }; p=${p%/*}; done
     NS=$(awk '$1 == "nameserver" && $2 !~ /^(127\.|::1$)/ && !s[$2]++ {printf "%s ", $2}' /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null || true)
     PORT=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)
+    PORT=${PORT:-22}; SSH_PORT=${SSH_PORT:-$PORT}
     get() {
         if command -v curl >/dev/null; then curl -fsSL --retry 3 -o "$2" "$1"
         elif command -v wget >/dev/null; then wget -q -O "$2" "$1"; else die "install curl or wget first"; fi || die "could not fetch $1"
@@ -805,11 +832,13 @@ RC
     awk -F: -v OFS=: -v h="${PW_HASH:-*}" '$1 == "root" {$2 = h} 1' "$S/etc/shadow" > "$W/shadow" && cat "$W/shadow" > "$S/etc/shadow"
     rm -f "$W/shadow"
     [ -n "$PW_HASH" ] && _l=yes _w=yes || _l=prohibit-password _w=no
-    printf 'Port %s\nPermitRootLogin %s\nPasswordAuthentication %s\nKbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n' \
-        "${PORT:-22}" "$_l" "$_w" > "$S/etc/ssh/sshd_config"
+    # the current port, and the new one if --ssh-port changes it
+    { printf 'Port %s\n' "$PORT"; [ "$SSH_PORT" = "$PORT" ] || printf 'Port %s\n' "$SSH_PORT"
+      printf 'PermitRootLogin %s\nPasswordAuthentication %s\nKbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n' "$_l" "$_w"
+    } > "$S/etc/ssh/sshd_config"
     rm -f "$S/dev/console"; mknod -m 600 "$S/dev/console" c 5 1
     cp "$0" "$S/root/nori.sh"
-    for v in SSH_KEY PW_HASH NET_MODE TZ_NAME CN BTRFS ZRAM ZSWAP DISK USE_UEFI; do
+    for v in SSH_KEY PW_HASH SSH_PORT IFNAME NET_MODE TZ_NAME CN BTRFS ZRAM ZSWAP DISK USE_UEFI; do
         eval "_v=\${$v:-}"; printf '%s=%s\n' "$v" "$(q "$_v")"
     done > "$S/root/nori.env"
 
@@ -851,6 +880,7 @@ RC
         fi
     fi
     trap - EXIT
+    [ "$SSH_PORT" = "$PORT" ] || step "SSH port $SSH_PORT on the new system ($PORT and $SSH_PORT on the rescue)"
     step "switching to the rescue: ssh in again in a few seconds and tail -f /var/log/nori.log"
     stop_all
     [ "$KX" = 0 ] || if [ "$KT" = 0 ]; then perl -e 'syscall(shift, 0xfee1dead, 672274793, 0x45584543, 0)' "$NR_RB"; else kx -e; fi || true
@@ -879,6 +909,7 @@ I=/tmp/nori-index IPID=
     wget -q -O "$I/P.xz" "$MIRROR/dists/$SUITE/main/binary-$DARCH/Packages.xz"; } >/dev/null 2>&1 & IPID=$!; }
 prepare_host
 [ "$USE_STATIC" = 1 ] && detect_network || true
+[ -z "$IFNAME" ] || nic_mac || die "--ifname: no network card with a default route"
 step "partitioning $DISK"; partition_and_mount
 step "debootstrap"; set_target_pkgs; bootstrap_debian
 configure_apt
