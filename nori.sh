@@ -375,7 +375,10 @@ set_target_pkgs() {
     _x=; [ "$BTRFS" = 0 ] || _x=btrfs-progs; [ -z "$ZRAM" ] || _x="$_x zram-tools"
     TARGET_PKGS="systemd systemd-sysv dbus iproute2 ca-certificates e2fsprogs nano vim-tiny curl wget nftables sudo
         $_k openssh-server cron iputils-ping zip unzip rsync fuse3 systemd-timesyncd $_x
-        netbase xz-utils less logrotate libpam-systemd psmisc lsof traceroute bzip2 bash-completion $GRUB_PKGS"
+        netbase xz-utils less logrotate libpam-systemd psmisc lsof traceroute bzip2 bash-completion
+        bc jq patch tree netcat-openbsd time mtr-tiny tmux
+        whois tcpdump iperf3 ripgrep
+        bsdextrautils xxd sqlite3 uuid-runtime inotify-tools dmidecode lsb-release $GRUB_PKGS"
 }
 
 install_packages() {
