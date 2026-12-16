@@ -75,8 +75,6 @@ size() {
 [ -z "$ZRAM" ] || [ -z "$ZSWAP" ] || die "--zram or --zswap, not both"
 [ -z "$ZRAM" ] || ZRAM=$(size "$ZRAM" %) || exit 1
 [ -z "$ZSWAP" ] || ZSWAP=$(size "$ZSWAP") || exit 1
-# zswap's swap: on btrfs a partition of that size, on ext4 a sparse image
-SWAP_MB=0; [ "$BTRFS" = 0 ] || [ -z "$ZSWAP" ] || SWAP_MB=$ZSWAP
 
 # SHA-512 crypt: only the hash is kept
 hash_pw() {
@@ -179,11 +177,12 @@ detect_disk() {
     done
     [ -n "$DISK" ] || { echo "No disk found" >&2; exit 1; }
     case $DISK in *[0-9]) _p=${DISK}p ;; *) _p=$DISK ;; esac
-    # the ESP (UEFI), the swap (btrfs + zswap), then / last, so it can grow with the disk
-    _n=1 PART_EFI= PART_SWAP=
-    [ "$USE_UEFI" = 0 ] || { PART_EFI=${_p}1; _n=2; }
-    [ "$SWAP_MB" = 0 ] || { PART_SWAP=$_p$_n; _n=$((_n + 1)); }
-    PART_ROOT=$_p$_n ROOT_N=$_n
+    if [ "$USE_UEFI" = 1 ]; then
+        PART_EFI="${_p}1"
+        PART_ROOT="${_p}2"
+    else
+        PART_ROOT="${_p}1"
+    fi
 }
 
 detect_network() {
@@ -222,44 +221,46 @@ make_root_fs() {
 partition_and_mount() {
     wipefs -a "$DISK" 2>/dev/null || true
     [ "$BTRFS" = 0 ] || btrfs device scan --forget 2>/dev/null || true
-    # / starts after the ESP and the swap
-    _s=1; [ "$USE_UEFI" = 0 ] || _s=9
-    _r=$((_s + SWAP_MB)) _sw=
-    [ "$SWAP_MB" = 0 ] || _sw="mkpart primary linux-swap ${_s}MiB ${_r}MiB"
 
     if [ "$USE_UEFI" = 1 ]; then
         parted -s "$DISK" mklabel gpt \
-            mkpart ESP fat16 1MiB 9MiB set 1 esp on $_sw \
-            mkpart primary "$FSTYPE" "${_r}MiB" 100%
+            mkpart ESP fat16 1MiB 9MiB set 1 esp on \
+            mkpart primary "$FSTYPE" 9MiB 100%
         settle
-        wipefs -a "$PART_EFI" $PART_SWAP "$PART_ROOT" 2>/dev/null || true
+        wipefs -a "$PART_EFI" "$PART_ROOT" 2>/dev/null || true
         mkfs.fat -n ESP "$PART_EFI"
         make_root_fs
         mount -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
         mkdir -p /mnt/boot/efi
         mount "$PART_EFI" /mnt/boot/efi
     else
-        parted -s "$DISK" mklabel msdos $_sw mkpart primary "$FSTYPE" "${_r}MiB" 100% set "$ROOT_N" boot on
+        parted -s "$DISK" mklabel msdos mkpart primary "$FSTYPE" 1MiB 100% set 1 boot on
         settle
-        wipefs -a $PART_SWAP "$PART_ROOT" 2>/dev/null || true
+        wipefs -a "$PART_ROOT" 2>/dev/null || true
         make_root_fs
         mount -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
     fi
 }
 
-# closure Packages OUTDIR "A seeds" "B seeds": the package set in one pass (debootstrap's resolver takes a minute).
-# A: debootstrap's minbase choice; B: what apt adds. Writes OUTDIR/Packages and OUTDIR/list.
+# closure Packages OUTDIR "A seeds" "B seeds" [OVERRIDE]: the package set in one pass (debootstrap's resolver takes a
+# minute). A: debootstrap's minbase choice; B: what apt adds. OVERRIDE: stanzas that replace the index's packages of
+# the same name (--btrfs: sid's kernel). Writes OUTDIR/Packages and OUTDIR/list.
 closure() {
     perl - "$@" << 'PL'
-my ($pf, $out, $sa, $sb) = @ARGV;
-my (%dep, %prov, %sel, @req);
+my ($pf, $out, $sa, $sb, $ov) = @ARGV;
+my (%dep, %prov, %sel, @req, %from);
 local $/ = "";
-open my $f, '<', $pf or die "$pf: $!\n";
-while (<$f>) {
-    my ($p) = /^Package: (\S+)/m or next;
-    $dep{$p} = join ', ', /^(?:Pre-)?Depends: (.*)$/mg;
-    push @req, $p if /^Priority: required$/m;
-    if (/^Provides: (.*)$/m) { for (split /\s*,\s*/, $1) { s/[\s(:].*//; push @{$prov{$_}}, $p } }
+my @files = ((defined $ov && $ov ne '') ? ($ov) : (), $pf);
+for my $file (@files) {
+    open my $f, '<', $file or die "$file: $!\n";
+    while (<$f>) {
+        my ($p) = /^Package: (\S+)/m or next;
+        next if exists $from{$p};
+        $from{$p} = $file;
+        $dep{$p} = join ', ', /^(?:Pre-)?Depends: (.*)$/mg;
+        push @req, $p if /^Priority: required$/m;
+        if (/^Provides: (.*)$/m) { for (split /\s*,\s*/, $1) { s/[\s(:].*//; push @{$prov{$_}}, $p } }
+    }
 }
 sub met { my $a = shift; exists $sel{$a} || grep { exists $sel{$_} } @{$prov{$a} || []} }
 sub walk {
@@ -282,18 +283,47 @@ sub walk {
 sub real { my $a = shift; exists $dep{$a} ? $a : $prov{$a} ? $prov{$a}[0] : die "no package $a\n" }
 walk('A', @req, map { real($_) } split ' ', $sa);
 walk('B', map { real($_) } split ' ', $sb);
-seek $f, 0, 0;
 open my $o, '>', "$out/Packages" or die;
 open my $l, '>', "$out/list" or die;
-while (<$f>) {
-    my ($p) = /^Package: (\S+)/m or next;
-    exists $sel{$p} or next;
-    s/\n*$/\n\n/;
-    print $o $_;
-    my %v = map { /^(\S+): (.*)$/ ? ($1, $2) : () } split /\n/;
-    print $l join(' ', $sel{$p}, $p, @v{qw(Version Architecture Filename SHA256)}), "\n";
+for my $file (@files) {
+    open my $f, '<', $file or die "$file: $!\n";
+    while (<$f>) {
+        my ($p) = /^Package: (\S+)/m or next;
+        exists $sel{$p} && $from{$p} eq $file or next;
+        s/\n*$/\n\n/;
+        print $o $_;
+        my %v = map { /^(\S+): (.*)$/ ? ($1, $2) : () } split /\n/;
+        print $l join(' ', $sel{$p}, $p, @v{qw(Version Architecture Filename SHA256)}), "\n";
+    }
 }
 PL
+}
+
+# --btrfs: sid's index, fetched in the background alongside trixie's and cut down to its kernel packages. grep keeps
+# up with xzcat, where awk over the whole index takes three times as long. Checked later, in sid_kernel.
+sid_index() {
+    _w=0
+    until command -v xzcat >/dev/null && { command -v wget >/dev/null || command -v curl >/dev/null; }; do
+        _w=$((_w + 1)); [ "$_w" -le 600 ] || return 1; sleep 0.2
+    done
+    if command -v wget >/dev/null; then _dl() { wget -q -O "$2" "$1"; }; else _dl() { curl -fsS -o "$2" "$1"; }; fi
+    _dl "$MIRROR/dists/sid/InRelease" "$SI/InRelease" &&
+        _dl "$MIRROR/dists/sid/main/binary-$DARCH/Packages.xz" "$SI/P.xz" || return 1
+    # idle CPU only; grep's group separators become blank lines, so each stanza stays a paragraph of its own
+    nice -n 19 xzcat "$SI/P.xz" | nice -n 19 grep -A60 -E '^Package: linux-(image|base|binary|modules)' | sed 's/^--$//' > "$SI/k"
+}
+
+# KOV: sid's kernel stanzas, once its index checks out against the signed InRelease; otherwise trixie's kernel
+sid_kernel() {
+    KOV=
+    [ -n "$SPID" ] && wait "$SPID" && [ -s "$SI/k" ] &&
+        gpgv -q --keyring /usr/share/keyrings/debian-archive-keyring.gpg --output - "$SI/InRelease" > "$SI/Release" 2>/dev/null &&
+        _h=$(awk -v p="main/binary-$DARCH/Packages.xz" '/^SHA256:/ {f = 1; next} /^[^ ]/ {f = 0} f && $3 == p {print $1}' "$SI/Release") &&
+        [ -n "$_h" ] && [ "$(sha256sum < "$SI/P.xz" | cut -c1-64)" = "$_h" ] &&
+        perl -00 -ne 'print if /^Package: linux-(image|base|binary|modules)/ && /^SHA256: /m' "$SI/k" > "$F/sid" &&
+        [ -s "$F/sid" ] && KOV=$F/sid ||
+        echo "nori: sid's index failed: trixie's kernel for now, apt upgrade brings sid's" >&2
+    rm -rf "$SI"
 }
 
 # debootstrap's packages fetched in parallel, checked against the signed index, served as a local mirror
@@ -313,7 +343,9 @@ fast_mirror() {
         [ "$_i" = 1 ] || return 1
     done
     rm -rf "$I"
-    xzcat "$F/P.xz" > "$F/Packages" && closure "$F/Packages" "$_d" apt "$TARGET_PKGS" || return 1
+    xzcat "$F/P.xz" > "$F/Packages" || return 1
+    [ "$BTRFS" = 0 ] || sid_kernel
+    closure "$F/Packages" "$_d" apt "$TARGET_PKGS" "$KOV" || return 1
     printf 'Suite: %s\nCodename: %s\nArchitectures: %s\nComponents: main\nSHA256:\n %s %s main/binary-%s/Packages\n' \
         "$SUITE" "$SUITE" "$DARCH" "$(sha256sum < "$_d/Packages" | cut -c1-64)" "$(wc -c < "$_d/Packages")" "$DARCH" > "$F/dists/$SUITE/Release"
     # A into the mirror, B into apt's cache
@@ -385,6 +417,13 @@ Dir::Cache::srcpkgcache "";
 Acquire::Languages "none";
 EOF
     echo "deb $MIRROR $SUITE main" > /mnt/etc/apt/sources.list
+    # --btrfs: the latest kernel, from sid, and nothing else from there
+    [ "$BTRFS" = 0 ] || {
+        mkdir -p /mnt/etc/apt/sources.list.d /mnt/etc/apt/preferences.d
+        echo "deb $MIRROR sid main" > /mnt/etc/apt/sources.list.d/sid-kernel.list
+        printf 'Package: linux-base linux-base-* linux-image-* linux-modules-* linux-binary-*\nPin: release n=sid\nPin-Priority: 500\n\nPackage: *\nPin: release n=sid\nPin-Priority: -10\n' \
+            > /mnt/etc/apt/preferences.d/sid-kernel-only
+    }
 }
 
 apt_get() { DEBIAN_FRONTEND=noninteractive chroot /mnt apt-get -q -y "$@"; }
@@ -393,6 +432,8 @@ set_target_pkgs() {
     if [ "$USE_UEFI" = 1 ]; then GRUB_PKGS="grub-efi-$DARCH-signed shim-signed efibootmgr"; else GRUB_PKGS=grub-pc; fi
     # the cloud kernel is built without zswap
     _k=linux-image-cloud-$DARCH; [ -z "$ZSWAP" ] || _k=linux-image-$DARCH
+    # --btrfs: sid's kernel (sid_kernel), which names dracut before initramfs-tools
+    [ "$BTRFS" = 0 ] || _k="initramfs-tools $_k"
     _x=; [ "$BTRFS" = 0 ] || _x=btrfs-progs; [ -z "$ZRAM" ] || _x="$_x zram-tools"
     TARGET_PKGS="systemd systemd-sysv dbus iproute2 ca-certificates e2fsprogs nano vim-tiny curl wget nftables sudo
         $_k openssh-server cron iputils-ping zip unzip rsync fuse3 systemd-timesyncd $_x
@@ -577,22 +618,15 @@ zswap_on() {
     echo RESUME=none > /mnt/etc/initramfs-tools/conf.d/resume
 }
 
-# btrfs: a swap partition before /, with no filesystem under the swap
-zswap_partition() {
-    chroot /mnt mkswap -L swap "$PART_SWAP" > /dev/null || {
-        echo "Warning: mkswap failed, skipping the swap partition and zswap." >&2
-        return 0
-    }
-    printf '%s\tnone\t\tswap\tsw,discard=once\t0 0\n' "$(fs_spec "$PART_SWAP" swap)" >> /mnt/etc/fstab
-    zswap_on
-}
-
-# ext4: a sparse image, /swap.img, on a loop device. Only the pages zswap writes out take disk space: the image is
+# a sparse image, /swap.img, on a loop device. Only the pages zswap writes out take disk space: the image is
 # discarded once at swapon, and freed slots are not punched back out (punching holes during reclaim froze btrfs
 # nodes), so it grows to its peak use until the next boot.
 zswap_image() {
-    truncate -s "${ZSWAP}M" /mnt/swap.img
+    # no copy-on-write (and so no compression) on btrfs; the flag only takes on an empty file
+    : > /mnt/swap.img
     chmod 600 /mnt/swap.img
+    [ "$BTRFS" = 0 ] || chroot /mnt chattr +C /swap.img || true
+    truncate -s "${ZSWAP}M" /mnt/swap.img
     # mkswap warns that the image has holes: it's sparse on purpose
     chroot /mnt mkswap /swap.img > /dev/null 2>&1 || {
         echo "Warning: mkswap failed, skipping the swap image and zswap." >&2
@@ -650,10 +684,7 @@ EOF
 }
 
 configure_swap() {
-    if [ -n "$ZRAM" ]; then configure_zram
-    elif [ -n "$PART_SWAP" ]; then zswap_partition
-    elif [ -n "$ZSWAP" ]; then zswap_image
-    fi
+    if [ -n "$ZRAM" ]; then configure_zram; elif [ -n "$ZSWAP" ]; then zswap_image; fi
 }
 
 cleanup() {
@@ -893,10 +924,6 @@ case $(awk '$2 == "/" {t = $3} END {print t}' /proc/mounts) in
     *) LIVE=0 ;;
 esac
 detect_disk
-# before anything changes: the swap partition leaves / 1 GB at least
-[ "$SWAP_MB" = 0 ] || [ "$RESUME" = 1 ] ||
-    [ $(( $(cat "/sys/class/block/${DISK##*/}/size") / 2048 - SWAP_MB - 9 )) -ge 1024 ] ||
-    die "--zswap ${SWAP_MB}M leaves less than 1 GB of $DISK for /"
 [ "$LIVE" = 1 ] || takeover
 if [ "$RESUME" = 1 ]; then
     trap '[ $? = 0 ] || echo "nori: FAILED, see /var/log/nori.log; sh /root/nori.sh --resume tries again" > /dev/console' EXIT
@@ -907,6 +934,9 @@ step "installing to $DISK"
 I=/tmp/nori-index IPID=
 [ "$RESUME" = 0 ] || { rm -rf "$I"; mkdir -p "$I"; { wget -q -O "$I/InRelease" "$MIRROR/dists/$SUITE/InRelease" &&
     wget -q -O "$I/P.xz" "$MIRROR/dists/$SUITE/main/binary-$DARCH/Packages.xz"; } >/dev/null 2>&1 & IPID=$!; }
+# --btrfs: sid's index too, for its kernel
+SI=/tmp/nori-sid SPID= KOV=
+[ "$BTRFS" = 0 ] || { rm -rf "$SI"; mkdir -p "$SI"; sid_index > /dev/null 2>&1 & SPID=$!; }
 prepare_host
 [ "$USE_STATIC" = 1 ] && detect_network || true
 [ -z "$IFNAME" ] || nic_mac || die "--ifname: no network card with a default route"
