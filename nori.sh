@@ -1,6 +1,6 @@
 #!/bin/sh
-# nori: install a minimal Debian 13 over this machine, from a rescue system in RAM.
-#   sh nori.sh [--ssh-key KEY] [--password PASS] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap [SIZE]] [--cn]
+# nori: install a minimal Debian 13 (or with --alpine, Alpine) over this machine, from a rescue system in RAM.
+#   sh nori.sh [--alpine] [--ssh-key KEY] [--password PASS] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap [SIZE]] [--cn]
 set -eu
 
 SUITE=trixie
@@ -8,7 +8,7 @@ MIRROR=http://deb.debian.org/debian
 ALPINE=https://dl-cdn.alpinelinux.org/alpine/latest-stable
 
 usage() {
-    echo "Usage: $0 [--ssh-key <public-key>] [--password <password>] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap [SIZE]] [--cn]" >&2
+    echo "Usage: $0 [--alpine] [--ssh-key <public-key>] [--password <password>] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap [SIZE]] [--cn]" >&2
     exit 1
 }
 die() { echo "nori: $*" >&2; exit 1; }
@@ -17,10 +17,11 @@ step() {
     echo "nori: $_t $*"; [ "$RESUME" = 0 ] || echo "nori: $*" > /dev/console 2>/dev/null || true
 }
 
-SSH_KEY= PASSWORD= PW_HASH= SSH_PORT= IFNAME= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 ZRAM= ZSWAP= DISK= USE_UEFI=
+SSH_KEY= PASSWORD= PW_HASH= SSH_PORT= IFNAME= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 ZRAM= ZSWAP= DISK= USE_UEFI= OS=debian
 while [ $# -gt 0 ]; do
     case $1 in
         --resume) RESUME=1; shift; continue ;;  # in the rescue
+        --alpine) OS=alpine; shift; continue ;;
         --cn) CN=1; shift; continue ;;
         --btrfs) BTRFS=1; shift; continue ;;
         --zswap) case ${2:--} in -*) ZSWAP=150%; shift; continue ;; esac ;;  # no SIZE: 1.5x the RAM
@@ -79,6 +80,9 @@ size() {
 [ -z "$ZRAM" ] || [ -z "$ZSWAP" ] || die "--zram or --zswap, not both"
 [ -z "$ZRAM" ] || ZRAM=$(size "$ZRAM" %) || exit 1
 [ -z "$ZSWAP" ] || ZSWAP=$(size "$ZSWAP") || exit 1
+[ "$OS" = debian ] || [ "$BTRFS$ZRAM$ZSWAP" = 0 ] || die "--alpine has no --btrfs, --zram or --zswap"
+# --alpine: the rescue's tools to install it with
+ATOOLS="parted e2fsprogs dosfstools wipefs blkid curl"
 
 # SHA-512 crypt: only the hash is kept
 hash_pw() {
@@ -121,6 +125,8 @@ if [ "$BTRFS" = 1 ]; then
 else
     FSTYPE=ext4 FSCK_PASS=1 MOUNT_OPTS=noatime,errors=remount-ro NOBARRIER=barrier=0 BARRIER=barrier=1
 fi
+# --alpine: the inode tables zeroed by the new system, not alongside the install (ext4's lazy init)
+[ "$OS" = debian ] || NOBARRIER="$NOBARRIER,noinit_itable"
 
 [ "$NET_MODE" = 1 ] && USE_STATIC=0 || USE_STATIC=1
 
@@ -158,8 +164,15 @@ prepare_host() {
     case "$HOST_OS" in
         alpine)
             [ "$USE_UEFI" = 0 ] || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
-            apk add -q $([ "$RESUME" = 1 ] || echo --no-cache) util-linux debootstrap e2fsprogs $_fs parted \
-                e2fsprogs-extra zstd dosfstools curl gpgv ;;
+            _nc=$([ "$RESUME" = 1 ] || echo --no-cache)
+            if [ "$OS" = debian ]; then
+                apk add -q $_nc util-linux debootstrap e2fsprogs $_fs parted e2fsprogs-extra zstd dosfstools curl gpgv
+            else   # the rescue has them already
+                for _c in parted mkfs.ext4 mkfs.fat wipefs curl; do
+                    command -v "$_c" >/dev/null || { apk add -q $_nc $ATOOLS; break; }
+                done
+                command -v kexec >/dev/null || apk add -q $_nc kexec-tools 2>/dev/null || true
+            fi ;;
         debian|ubuntu)
             apt-get update -q
             apt_install util-linux debootstrap parted e2fsprogs $_fs zstd dosfstools curl gpgv xz-utils ;;
@@ -217,7 +230,11 @@ make_root_fs() {
         btrfs device scan --forget 2>/dev/null || true
         btrfs device scan 2>/dev/null || true
     else
-        mkfs.ext4 -F -m 0 -i 8192 -L root "$PART_ROOT"
+        # --alpine: no discard pass over the whole disk first (seconds on a big virtual disk), the journal not zeroed
+        # (up to 1 GB on a big disk; its checksums tell old blocks from new), and on BIOS no 64bit feature, which
+        # Alpine's syslinux can't read (as Alpine's setup-disk makes it)
+        _o=; [ "$OS" = debian ] || { _o="-E nodiscard,lazy_journal_init=1"; [ "$USE_UEFI" = 1 ] || _o="$_o -O ^64bit"; }
+        mkfs.ext4 -F -m 0 -i 8192 $_o -L root "$PART_ROOT"
     fi
     settle
 }
@@ -489,6 +506,7 @@ configure_system() {
     else
         printf "%s\t/\t%s\t%s\t0 %s\n" "$ROOT_SPEC" "$FSTYPE" "$MOUNT_OPTS" "$FSCK_PASS" > /mnt/etc/fstab
     fi
+    [ "$OS" = debian ] || printf 'tmpfs\t/tmp\ttmpfs\tnosuid,nodev\t0 0\n' >> /mnt/etc/fstab
 
     # Google, then Cloudflare; IPv6 first without IPv4 (glibc reads three)
     _ns="8.8.8.8 1.1.1.1 2001:4860:4860::8888 2606:4700:4700::1111"
@@ -496,16 +514,19 @@ configure_system() {
     printf 'nameserver %s\n' $_ns > /mnt/etc/resolv.conf
     echo "localhost" > /mnt/etc/hostname
     printf "127.0.0.1\tlocalhost\n::1\t\tlocalhost ip6-localhost ip6-loopback\n" > /mnt/etc/hosts
-    # LC_ALL: SSH clients can't override the locale
-    printf "LANG=C.UTF-8\nLC_ALL=C.UTF-8\n" | tee /mnt/etc/default/locale > /mnt/etc/environment
 
-    mkdir -p /mnt/etc/sysctl.d/ /mnt/etc/systemd/journald.conf.d/
+    mkdir -p /mnt/etc/sysctl.d/
     cat >> /mnt/etc/sysctl.d/99-sysctl.conf << 'EOF'
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
     [ -z "$ZRAM$ZSWAP" ] || printf 'vm.swappiness=180\nvm.watermark_boost_factor=0\nvm.page-cluster=0\nvm.extfrag_threshold=0\n' \
         >> /mnt/etc/sysctl.d/99-sysctl.conf
+    [ "$OS" = debian ] || return 0
+
+    # LC_ALL: SSH clients can't override the locale
+    printf "LANG=C.UTF-8\nLC_ALL=C.UTF-8\n" | tee /mnt/etc/default/locale > /mnt/etc/environment
+    mkdir -p /mnt/etc/systemd/journald.conf.d/
     printf "[Journal]\nSystemMaxUse=32M\nRuntimeMaxUse=32M\n" \
         > /mnt/etc/systemd/journald.conf.d/size.conf
 
@@ -524,13 +545,18 @@ configure_ssh() {
     if [ -n "$PW_HASH" ]; then
         printf 'root:%s\n' "$PW_HASH" | chroot /mnt chpasswd -e
         _l=yes _w=yes
+    elif [ "$OS" = alpine ]; then   # '*', not '!': Alpine's sshd (no PAM) refuses keys for a locked account
+        sed -i 's/^root:[^:]*:/root:*:/' /mnt/etc/shadow
+        _l=prohibit-password _w=no
     else
         chroot /mnt passwd -l root
         _l=prohibit-password _w=no
     fi
     mkdir -p /mnt/etc/ssh/sshd_config.d/
     { [ "${SSH_PORT:-22}" = 22 ] || printf 'Port %s\n' "$SSH_PORT"
-      printf 'PermitRootLogin %s\nPasswordAuthentication %s\n' "$_l" "$_w"; } > /mnt/etc/ssh/sshd_config.d/99-local.conf
+      printf 'PermitRootLogin %s\nPasswordAuthentication %s\n' "$_l" "$_w"
+      [ "$OS" = debian ] || echo 'AllowTcpForwarding yes'   # Alpine's default is no, Debian's yes
+    } > /mnt/etc/ssh/sshd_config.d/99-local.conf
     mkdir -p /mnt/etc/ssh/ssh_config.d/
     cat > /mnt/etc/ssh/ssh_config.d/99-local.conf << 'EOF'
 Host *
@@ -691,10 +717,189 @@ configure_swap() {
     if [ -n "$ZRAM" ]; then configure_zram; elif [ -n "$ZSWAP" ]; then zswap_image; fi
 }
 
+# --- --alpine: the stable release with its latest kernel (linux-virt), OpenRC and busybox, booted by syslinux (BIOS)
+# or GRUB (UEFI). No --btrfs, --zram or --zswap.
+set_alpine_pkgs() {
+    if [ "$USE_UEFI" = 1 ]; then _b="grub grub-efi"; else _b=syslinux; fi
+    # nori's Debian set, less what busybox does (cron, NTP, syslog, vi); vim runs busybox's vi. The kernel,
+    # linux-virt, is added on its own (bootstrap_alpine)
+    APKG="alpine-base mkinitfs openssh iproute2 ca-certificates e2fsprogs nano curl wget nftables sudo
+        iputils-ping zip unzip rsync fuse3 xz less logrotate psmisc lsof traceroute bzip2 bash bash-completion
+        bc jq patch tree netcat-openbsd time mtr tmux whois tcpdump iperf3 ripgrep util-linux-misc lsblk findmnt
+        xxd sqlite uuidgen inotify-tools dmidecode lsb-release-minimal $_b $([ -z "$TZ_NAME" ] || echo tzdata)"
+}
+
+# In the background while the disk is partitioned, into a local repository in RAM: the indexes; the kernel, by far
+# the biggest, in 8 ranges as soon as the main index names it; apk's plan (install_if packages too), then the rest
+# all at once. Plain HTTP: apk checks the indexes' signatures and each package against its index. Any failure:
+# bootstrap_alpine installs from the mirror.
+apk_fetch() {
+    _h=http://${ALPINE#*://} _m=$AI/main/$ARCH
+    mkdir -p "$_m" "$AI/community/$ARCH" "$AI/r/etc/apk" "$AI/r/lib/apk/db"
+    wget -q -O "$AI/community/$ARCH/APKINDEX.tar.gz" "$_h/community/$ARCH/APKINDEX.tar.gz" & _c=$!
+    wget -q -O "$_m/APKINDEX.tar.gz" "$_h/main/$ARCH/APKINDEX.tar.gz" || return 1
+    # curl's config: a block per transfer, "next" between them (else options like range apply to every URL);
+    # with 1, files over 8 MB in 8 ranges each (listed in split)
+    _cfg() { awk -v r="$1" -v s="$AI/split" '
+        function b(o, u, g) {printf "%surl = \"%s\"\noutput = \"%s\"\n%sfail\nretry = 3\nhttp1.1\nconnect-timeout = 10\n",
+            (n++ ? "next\n" : ""), u, o, (g == "" ? "" : "range = \"" g "\"\n")}
+        r && $3 > 8388608 {c = int($3 / 8) + 1; print $1 >> s
+            for (j = 0; j < 8; j++) b($1 "." j, $2, (j * c) "-" (j < 7 ? j * c + c - 1 : "")); next}
+        {b($1, $2, "")}' "$2"; }
+    _get() { [ ! -s "$1" ] || curl -sS --parallel --parallel-max 16 -K "$1"; }
+    _w=0; until command -v curl >/dev/null; do _w=$((_w + 1)); [ "$_w" -le 600 ] || return 1; sleep 0.2; done
+    # FILE URL SIZE
+    tar -xzOf "$_m/APKINDEX.tar.gz" APKINDEX | grep -x -A3 P:linux-virt | awk -v m="$_m" -v h="$_h/main/$ARCH" '
+        /^V:/ {v = substr($0, 3)} /^S:/ {print m "/linux-virt-" v ".apk", h "/linux-virt-" v ".apk", substr($0, 3); exit}' > "$AI/kernel"
+    _cfg 1 "$AI/kernel" > "$AI/kcurl"; _get "$AI/kcurl" & _k=$!
+    wait "$_c" || return 1
+    printf '%s\n' "$AI/main" "$AI/community" > "$AI/repos"
+    # an empty database to plan against: apk's solver picks the packages, as apk add would
+    cp -rL /etc/apk/keys "$AI/r/etc/apk/"; : > "$AI/r/etc/apk/world"; echo "$ARCH" > "$AI/r/etc/apk/arch"
+    apk --root "$AI/r" --repositories-file "$AI/repos" query --recursive --fields download-url,file-size $APKG linux-virt |
+        awk -v d="$AI" -v h="$_h" '/^File-Size:/ {s = $2} /^Download-URL:/ {u = $2}
+            /^$/ {if (u != "") print u, h substr(u, length(d) + 1), s; u = ""} END {if (u != "") print u, h substr(u, length(d) + 1), s}' > "$AI/files"
+    [ -s "$AI/files" ] || return 1
+    grep -v -x -F -f "$AI/kernel" "$AI/files" | _cfg 1 - > "$AI/curl"
+    _get "$AI/curl" || true
+    wait "$_k" || true
+    [ ! -s "$AI/split" ] || while read -r _f; do cat "$_f".[0-7] > "$_f" 2>/dev/null; rm -f "$_f".[0-7]; done < "$AI/split"
+    # what came short (a CDN may refuse ranges of a file it hasn't cached yet), once more whole
+    stat -c '%n %s' $(cut -d' ' -f1 "$AI/files") 2>/dev/null | awk 'NR == FNR {got[$1] = $2; next} got[$1] != $3' - "$AI/files" > "$AI/short"
+    [ ! -s "$AI/short" ] || { echo "nori: once more, whole: $(wc -l < "$AI/short") package(s)"; _cfg 0 "$AI/short" > "$AI/retry" && _get "$AI/retry"; }
+}
+
+bootstrap_alpine() {
+    ROOT_SPEC=$(fs_spec "$PART_ROOT" root)
+    KCMD="root=$ROOT_SPEC modules=sd-mod,ext4 rootfstype=ext4 quiet transparent_hugepage=never console=tty0 console=$TTY,115200"
+    _f=/mnt/etc/mkinitfs/features.d
+    mkdir -p /mnt/etc/apk "$_f"
+    cp -rL /etc/apk/keys /mnt/etc/apk/
+    printf '%s/main\n%s/community\n' "$ALPINE" "$ALPINE" > /mnt/etc/apk/repositories
+    # Written before the packages, which leave their own copies as .apk-new. The initramfs: the disk drivers a
+    # virtual machine boots from (AHCI, PIIX, Xen and VMware PVSCSI are built in) and ext4; Alpine's base less apk
+    # (no diskless boot here) and less the screen's driver but on UEFI; uncompressed (its modules are gzipped
+    # already). The bootloader's trigger off: bootloader_alpine writes its config once, and upgrades keep the
+    # kernel's file names.
+    printf '%s\n' /bin/busybox /bin/sh /sbin/modprobe /lib/mdev /sbin/nlplug-findfs '/etc/modprobe.d/*.conf' > "$_f/nori-base.files"
+    [ "$USE_UEFI" != 1 ] || echo 'kernel/drivers/gpu/drm/tiny/simpledrm.ko*' > "$_f/nori-base.modules"
+    for _m in block/virtio_blk nvme/host/nvme 'ata/*' scsi/sd_mod scsi/virtio_scsi scsi/hv_storvsc scsi/xen-scsifront \
+        message/fusion/mptspi message/fusion/mptsas; do echo "kernel/drivers/$_m.ko*"; done > "$_f/nori-disk.modules"
+    printf 'features="nori-base nori-disk ext4"\ninitfscomp=none\n' > /mnt/etc/mkinitfs/mkinitfs.conf
+    # hwdrivers loads every driver the hardware asks for: not these, which a server has no use for and which cost
+    # 0.03 to 0.2 s of each boot (the VGA framebuffer most); modprobe NAME still loads one
+    mkdir -p /mnt/etc/modprobe.d
+    { echo '# nori: hardware a server has no use for, left out at boot; modprobe NAME still loads it'
+      for _m in floppy psmouse sr_mod i2c_piix4 qemu_fw_cfg bochs cirrus_qemu qxl virtio_gpu vmwgfx hyperv_drm; do
+          echo "blacklist $_m"; done; } > /mnt/etc/modprobe.d/nori.conf
+    echo disable_trigger=1 > "/mnt/etc/update-$([ "$USE_UEFI" = 1 ] && echo grub || echo extlinux).conf"
+    for d in /dev /dev/pts /proc /sys; do mkdir -p "/mnt$d"; mount -o bind "$d" "/mnt$d"; done   # busybox: no -B
+    # the disk written while apk unpacks, rather than all of it at cleanup's sync
+    echo $((16 << 20)) > /proc/sys/vm/dirty_background_bytes 2>/dev/null || true
+    # The kernel last, alone and without scripts: its triggers would only remake the modules.dep it ships (depmod,
+    # about 1 s) and the initramfs, which mkinitfs makes below while the system is configured. From its file, with
+    # no index to load (0.4 s).
+    _a() { apk --root /mnt --no-progress "$@"; }
+    if ! { wait "$APID" && _a --repositories-file "$AI/repos" add --initdb $APKG &&
+           _a --repositories-file /dev/null --no-scripts add "$(cut -d' ' -f1 "$AI/kernel")"; }; then
+        echo "nori: the fast path failed ($(tail -n 2 "$AI.log" 2>/dev/null | tr '\n' ' ')); apk from the mirror" >&2
+        { _a add --initdb $APKG && _a --no-scripts add linux-virt; } || die "apk could not install the system"
+    fi
+    # added from its file, world holds the kernel to that file: by name instead, so apk upgrade moves it on
+    sed -i 's/^linux-virt[<>=~].*/linux-virt/' /mnt/etc/apk/world
+    rm -rf "$AI" "$AI.log"
+    _k=$(ls /mnt/lib/modules)
+    cp "/mnt/lib/modules/$_k/kernel-suffix" "/mnt/lib/modules/$_k/initramfs-suffix"   # as the trigger leaves it
+    ln -sf . /mnt/boot/boot
+    chroot /mnt mkinitfs -o /boot/initramfs-virt "$_k" > /dev/null & IRPID=$!
+    # the release installed, not latest-stable, so apk upgrade stays on it
+    _v=$(cut -d. -f1,2 /mnt/etc/alpine-release 2>/dev/null || true)
+    [ -z "$_v" ] || sed -i "s#/latest-stable/#/v$_v/#" /mnt/etc/apk/repositories
+    # the old host keys, so the fingerprint stays
+    [ "$RESUME" = 0 ] || cp -p /etc/ssh/ssh_host_*key* /mnt/etc/ssh/ 2>/dev/null || true
+}
+
+# ifupdown-ng; the card by its kernel name (eth0), or with --ifname renamed by its MAC (busybox nameif) at boot
+configure_network_alpine() {
+    _d=$({ ip -4 route show default; ip -6 route show default; } 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+    _d=${IFNAME:-${_d:-eth0}}
+    if [ -n "$IFNAME" ]; then
+        printf '%s %s\n' "$IFNAME" "$NIC_MAC" > /mnt/etc/mactab
+        printf '#!/sbin/openrc-run\ndescription="Names network cards by MAC (/etc/mactab)"\ndepend() { need dev; after hwdrivers modules; before net; }\nstart() { ebegin "Naming network cards"; nameif; eend $?; }\n' \
+            > /mnt/etc/init.d/nameif
+        chmod 755 /mnt/etc/init.d/nameif
+        mkdir -p /mnt/etc/runlevels/boot; ln -sf /etc/init.d/nameif /mnt/etc/runlevels/boot/nameif
+    fi
+    mkdir -p /mnt/etc/network
+    {
+        printf 'auto lo\niface lo inet loopback\n\nauto %s\n' "$_d"
+        if [ "$USE_STATIC" = 1 ]; then
+            # no RA, and the addresses usable at once: no DAD, and no random wait before the kernel calls it done
+            # (router_solicitation_delay), which busybox's if-up.d/dad would sit out (1 to 3 s); gateways on-link
+            # (ifupdown-ng adds them so)
+            printf 'iface %s\n\tpre-up sysctl -q -w net.ipv6.conf.%s.accept_ra=0 net.ipv6.conf.%s.dad_transmits=0 net.ipv6.conf.%s.router_solicitation_delay=0 2>/dev/null; true\n' "$_d" "$_d" "$_d" "$_d"
+            [ -z "${IPV4:-}" ] || [ -z "${GW4:-}" ] || printf '\taddress %s\n\tgateway %s\n' "$IPV4" "$GW4"
+            [ -z "${IPV6:-}" ] || [ -z "${GW6:-}" ] || printf '\taddress %s\n\tgateway %s\n' "$IPV6" "$GW6"
+        else
+            printf 'iface %s inet dhcp\n\tpre-up sysctl -q -w net.ipv6.conf.%s.dad_transmits=0 net.ipv6.conf.%s.router_solicitation_delay=0 2>/dev/null; true\n' "$_d" "$_d" "$_d"
+        fi
+    } > /mnt/etc/network/interfaces
+}
+
+configure_alpine() {
+    # setup-alpine's services, less fsck (root needs it)
+    for _s in sysinit:devfs sysinit:dmesg sysinit:mdev sysinit:hwdrivers boot:modules boot:sysctl boot:hostname \
+        boot:bootmisc boot:syslog boot:networking boot:seedrng default:sshd default:crond default:ntpd default:acpid \
+        shutdown:killprocs shutdown:mount-ro shutdown:savecache; do
+        mkdir -p "/mnt/etc/runlevels/${_s%%:*}"; ln -sf "/etc/init.d/${_s#*:}" "/mnt/etc/runlevels/${_s%%:*}/${_s#*:}"
+    done
+    # syslog needs a clock service: hwclock, whose read of the RTC waits for its next second (up to 1 s). The kernel
+    # set the clock from the RTC already, and writes it back while NTP keeps it (RTC_HCTOSYS, RTC_SYSTOHC).
+    printf 'clock_hctosys="NO"\nclock_systohc="NO"\n' >> /mnt/etc/conf.d/hwclock
+    # sshd first of the default runlevel
+    echo 'rc_before="acpid crond ntpd"' >> /mnt/etc/conf.d/sshd
+    # getty on tty1 and the serial console only
+    sed -i -e '/^tty[2-9]::/d' -e "/^#*$TTY::/d" /mnt/etc/inittab
+    printf '%s::respawn:/sbin/getty -L 115200 %s vt100\n' "$TTY" "$TTY" >> /mnt/etc/inittab
+    # bash for root, as on Debian; vim is busybox's vi
+    sed -i 's#^\(root:[^:]*:0:0:[^:]*:[^:]*:\)/bin/sh$#\1/bin/bash#' /mnt/etc/passwd
+    mkdir -p /mnt/usr/local/bin
+    printf '#!/bin/sh\nexec vi "$@"\n' > /mnt/usr/local/bin/vim
+    chmod 755 /mnt/usr/local/bin/vim
+}
+
+# no menu, no wait: syslinux on BIOS, GRUB on UEFI
+bootloader_alpine() {
+    if [ "$USE_UEFI" = 1 ]; then
+        echo '# nori: update-grub runs by hand; kernel upgrades keep the names in grub.cfg' > /mnt/etc/update-grub.conf
+        echo disable_trigger=1 >> /mnt/etc/update-grub.conf
+        { printf 'GRUB_DISTRIBUTOR="Alpine"\nGRUB_TIMEOUT=0\nGRUB_DISABLE_SUBMENU=true\nGRUB_DISABLE_RECOVERY=true\n'
+          printf 'GRUB_CMDLINE_LINUX_DEFAULT="%s"\nGRUB_CMDLINE_LINUX="%s"\n' "${KCMD#* }" ""
+          if [ "$DARCH" = amd64 ]; then
+              printf 'GRUB_TERMINAL="serial console"\nGRUB_SERIAL_COMMAND="serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1"\n'
+          else echo GRUB_TERMINAL=console; fi; } > /mnt/etc/default/grub
+        chroot /mnt grub-install --target="$EFI_T" --efi-directory=/boot/efi --bootloader-id=alpine --removable
+        wait "$IRPID" || die "mkinitfs failed"
+        chroot /mnt update-grub
+    else   # Alpine's settings file back, its trigger still off
+        [ ! -f /mnt/etc/update-extlinux.conf.apk-new ] || mv /mnt/etc/update-extlinux.conf.apk-new /mnt/etc/update-extlinux.conf
+        sed -i 's/^disable_trigger=.*/disable_trigger=1/' /mnt/etc/update-extlinux.conf
+        printf 'DEFAULT virt\nPROMPT 0\nLABEL virt\n  LINUX vmlinuz-virt\n  INITRD initramfs-virt\n  APPEND %s\n' "$KCMD" \
+            > /mnt/boot/extlinux.conf
+        chroot /mnt extlinux --install /boot
+        dd if=/mnt/usr/share/syslinux/mbr.bin of="$DISK" bs=440 count=1 conv=notrunc 2>/dev/null
+        wait "$IRPID" || die "mkinitfs failed"
+    fi
+}
+
 cleanup() {
-    DEBIAN_FRONTEND=noninteractive chroot /mnt apt-get clean
-    for d in locale doc man info; do rm -rf "/mnt/usr/share/$d"/*; done
-    rm -rf /mnt/var/lib/apt/lists/* /mnt/etc/dpkg/dpkg.cfg.d/02nori-unsafe-io /mnt/etc/apt/apt.conf.d/99zz-nori
+    if [ "$OS" = alpine ]; then
+        find /mnt/etc -name '*.apk-new' -delete
+    else
+        DEBIAN_FRONTEND=noninteractive chroot /mnt apt-get clean
+        for d in locale doc man info; do rm -rf "/mnt/usr/share/$d"/*; done
+        rm -rf /mnt/var/lib/apt/lists/* /mnt/etc/dpkg/dpkg.cfg.d/02nori-unsafe-io /mnt/etc/apt/apt.conf.d/99zz-nori
+    fi
     mount -o "remount,$BARRIER" /mnt
     sync
 }
@@ -721,16 +926,21 @@ stop_all() {
     sync
 }
 
-# kexec into the new system (perl, or kexec-tools on Alpine's kernel and on arm64), else reboot
+# kexec into the new system (perl, or kexec-tools on Alpine's kernel, on arm64 and with --alpine), else reboot
 start_new_system() {
-    _k=$(cd /mnt/boot && ls vmlinuz-* 2>/dev/null | tail -n1)
-    _c=$(awk '$1 == "linux" {for (i = 3; i <= NF; i++) printf "%s ", $i; exit}' /mnt/boot/grub/grub.cfg 2>/dev/null || true)
-    if [ -n "$_k" ] && [ -n "$_c" ] &&
+    if [ "$OS" = alpine ]; then
+        _k=/boot/vmlinuz-virt _i=/boot/initramfs-virt _c=$KCMD
+    else
+        _k=$(cd /mnt/boot && ls vmlinuz-* 2>/dev/null | tail -n1)
+        _i=/boot/initrd.img-${_k#vmlinuz-} _k=/boot/$_k
+        _c=$(awk '$1 == "linux" {for (i = 3; i <= NF; i++) printf "%s ", $i; exit}' /mnt/boot/grub/grub.cfg 2>/dev/null || true)
+    fi
+    if [ -f "/mnt$_k" ] && [ -n "$_c" ] &&
         [ "$(cat /proc/sys/kernel/kexec_load_disabled 2>/dev/null || echo 1)" = 0 ] &&
-        { chroot /mnt perl -e '$n = shift; open(K, "<", $ARGV[0]) && open(I, "<", $ARGV[1]) or die "$!\n";
+        { { [ "$OS" = debian ] && chroot /mnt perl -e '$n = shift; open(K, "<", $ARGV[0]) && open(I, "<", $ARGV[1]) or die "$!\n";
             syscall($n, fileno(K), fileno(I), length($ARGV[2]) + 1, $ARGV[2], 0) == 0 or die "kexec: $!\n"' \
-            "$NR_KF" "/boot/$_k" "/boot/initrd.img-${_k#vmlinuz-}" "$_c" ||
-          { command -v kexec >/dev/null && kexec -l "/mnt/boot/$_k" --initrd="/mnt/boot/initrd.img-${_k#vmlinuz-}" --command-line="$_c"; }; }; then
+            "$NR_KF" "$_k" "$_i" "$_c"; } ||
+          { command -v kexec >/dev/null && kexec -l "/mnt$_k" --initrd="/mnt$_i" --command-line="$_c"; }; }; then
         step "done: starting the new system (kexec)"
         [ "$RESUME" = 0 ] || cp /var/log/nori.log /mnt/var/log/nori.log 2>/dev/null || true
         for m in /mnt/sys/firmware/efi/efivars /mnt/boot/efi /mnt/run /mnt/sys /mnt/proc /mnt/dev/pts /mnt/dev; do
@@ -738,7 +948,8 @@ start_new_system() {
         done
         mount -o remount,ro /mnt 2>/dev/null || true
         stop_all
-        chroot /mnt perl -e 'syscall(shift, 0xfee1dead, 672274793, 0x45584543, 0)' "$NR_RB" || true
+        { [ "$OS" = debian ] && chroot /mnt perl -e 'syscall(shift, 0xfee1dead, 672274793, 0x45584543, 0)' "$NR_RB"; } ||
+            kexec -e || true
     fi
     step "done: rebooting"
     [ "$RESUME" = 0 ] || cp /var/log/nori.log /mnt/var/log/nori.log 2>/dev/null || true
@@ -801,11 +1012,13 @@ takeover() {
     get "$ALPINE/releases/$ARCH/${R% *}" "$W/root.tgz"
     [ "$(sha256sum "$W/root.tgz" | cut -d' ' -f1)" = "${R#* }" ] || die "${R% *}: bad checksum"
     tar -xzf "$W/root.tgz" -C "$S"; rm -f "$W/root.tgz" "$W/rel"
+    # kexec-tools for the jump here; with --alpine also for the jump to it, with the tools to install it
+    RT=; [ "$KT" = 0 ] || RT=kexec-tools; [ "$OS" = debian ] || RT="kexec-tools $ATOOLS"
     printf '%s/main\n' "$ALPINE" > "$S/etc/apk/repositories"
-    [ "$KT" = 0 ] || printf '%s/community\n' "$ALPINE" >> "$S/etc/apk/repositories"   # kexec-tools
+    [ -z "$RT" ] || printf '%s/community\n' "$ALPINE" >> "$S/etc/apk/repositories"
     printf 'nameserver %s\n' ${NS:-1.1.1.1 8.8.8.8} > "$S/etc/resolv.conf"
     mount -t proc proc "$S/proc"
-    chroot "$S" apk add -q --no-progress openssh-server kmod iproute2-minimal $([ "$KT" = 0 ] || echo kexec-tools) || echo "nori: apk reported errors (checked below)" >&2
+    chroot "$S" apk add -q --no-progress openssh-server kmod iproute2-minimal $RT || echo "nori: apk reported errors (checked below)" >&2
     mkdir -p "$S/lib/modules"
     if [ -n "$FLAVOR" ]; then
         chroot "$S" apk fetch -q --no-progress -o /tmp "linux-$FLAVOR" || die "could not fetch linux-$FLAVOR"
@@ -858,7 +1071,7 @@ sh /root/nori.sh --resume > /var/log/nori.log 2>&1 &
 RC
     chmod 755 "$S/init" "$S/etc/rescue.rc"
     echo nori > "$S/etc/hostname"
-    printf 'nori is installing Debian: tail -f /var/log/nori.log\n' > "$S/etc/motd"
+    printf 'nori is installing %s: tail -f /var/log/nori.log\n' "$([ "$OS" = debian ] && echo Debian || echo Alpine)" > "$S/etc/motd"
     mkdir -p "$S/root/.ssh"; chmod 700 "$S/root/.ssh"
     [ -z "$SSH_KEY" ] || { printf '%s\n' "$SSH_KEY" > "$S/root/.ssh/authorized_keys"; chmod 600 "$S/root/.ssh/authorized_keys"; }
     cp -p /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub "$S/etc/ssh/" 2>/dev/null || true
@@ -873,7 +1086,7 @@ RC
     } > "$S/etc/ssh/sshd_config"
     rm -f "$S/dev/console"; mknod -m 600 "$S/dev/console" c 5 1
     cp "$0" "$S/root/nori.sh"
-    for v in SSH_KEY PW_HASH SSH_PORT IFNAME NET_MODE TZ_NAME CN BTRFS ZRAM ZSWAP DISK USE_UEFI; do
+    for v in SSH_KEY PW_HASH SSH_PORT IFNAME NET_MODE TZ_NAME CN BTRFS ZRAM ZSWAP DISK USE_UEFI OS; do
         eval "_v=\${$v:-}"; printf '%s=%s\n' "$v" "$(q "$_v")"
     done > "$S/root/nori.env"
 
@@ -927,6 +1140,7 @@ case $(awk '$2 == "/" {t = $3} END {print t}' /proc/mounts) in
     rootfs|tmpfs|ramfs|overlay|squashfs|aufs|iso9660|nfs|nfs4) LIVE=1 ;;
     *) LIVE=0 ;;
 esac
+[ "$LIVE" = 0 ] || [ "$OS" = debian ] || command -v apk >/dev/null || die "--alpine: from a live system, an Alpine one only"
 detect_disk
 [ "$LIVE" = 1 ] || takeover
 if [ "$RESUME" = 1 ]; then
@@ -934,27 +1148,44 @@ if [ "$RESUME" = 1 ]; then
     i=0; until [ -b "$DISK" ]; do i=$((i + 1)); [ $i -le 100 ] || die "no $DISK"; sleep 0.1; done
 fi
 step "installing to $DISK"
-# the rescue fetches the index while the tools install
-I=/tmp/nori-index IPID=
-[ "$RESUME" = 0 ] || { rm -rf "$I"; mkdir -p "$I"; { wget -q -O "$I/InRelease" "$MIRROR/dists/$SUITE/InRelease" &&
-    wget -q -O "$I/P.xz" "$MIRROR/dists/$SUITE/main/binary-$DARCH/Packages.xz"; } >/dev/null 2>&1 & IPID=$!; }
-# --btrfs: sid's index too, for its kernel
-SI=/tmp/nori-sid SPID= KOV=
-[ "$BTRFS" = 0 ] || { rm -rf "$SI"; mkdir -p "$SI"; sid_index > /dev/null 2>&1 & SPID=$!; }
+if [ "$OS" = alpine ]; then
+    # the packages download while the disk is prepared
+    AI=/tmp/nori-apk; rm -rf "$AI"; mkdir -p "$AI"; set_alpine_pkgs
+    apk_fetch > "$AI.log" 2>&1 & APID=$!
+else
+    # the rescue fetches the index while the tools install
+    I=/tmp/nori-index IPID=
+    [ "$RESUME" = 0 ] || { rm -rf "$I"; mkdir -p "$I"; { wget -q -O "$I/InRelease" "$MIRROR/dists/$SUITE/InRelease" &&
+        wget -q -O "$I/P.xz" "$MIRROR/dists/$SUITE/main/binary-$DARCH/Packages.xz"; } >/dev/null 2>&1 & IPID=$!; }
+    # --btrfs: sid's index too, for its kernel
+    SI=/tmp/nori-sid SPID= KOV=
+    [ "$BTRFS" = 0 ] || { rm -rf "$SI"; mkdir -p "$SI"; sid_index > /dev/null 2>&1 & SPID=$!; }
+fi
 prepare_host
 [ "$USE_STATIC" = 1 ] && detect_network || true
 [ -z "$IFNAME" ] || nic_mac || die "--ifname: no network card with a default route"
 step "partitioning $DISK"; partition_and_mount
-step "debootstrap"; set_target_pkgs; bootstrap_debian
-configure_apt
-step "installing packages"; install_packages
-step "configuring"
-configure_system
-configure_ssh
-configure_network
-configure_time
-configure_swap
-build_initramfs & IRPID=$!
-configure_bootloader
+if [ "$OS" = alpine ]; then
+    step "installing Alpine"; bootstrap_alpine
+    step "configuring"
+    configure_system
+    configure_ssh
+    configure_network_alpine
+    configure_time
+    configure_alpine
+    bootloader_alpine
+else
+    step "debootstrap"; set_target_pkgs; bootstrap_debian
+    configure_apt
+    step "installing packages"; install_packages
+    step "configuring"
+    configure_system
+    configure_ssh
+    configure_network
+    configure_time
+    configure_swap
+    build_initramfs & IRPID=$!
+    configure_bootloader
+fi
 cleanup
 start_new_system
