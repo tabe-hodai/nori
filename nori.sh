@@ -239,6 +239,7 @@ make_root_fs() {
     settle
 }
 
+# Mounts name the type: the kernel then loads its module, which the rescue may still be loading in the background
 partition_and_mount() {
     # -f: no re-read of the partition table, which wipefs waits 0.25 s for; parted tells the kernel the new one
     wipefs -a -f "$DISK" 2>/dev/null || true
@@ -252,15 +253,15 @@ partition_and_mount() {
         wipefs -a "$PART_EFI" "$PART_ROOT" 2>/dev/null || true
         mkfs.fat -n ESP "$PART_EFI"
         make_root_fs
-        mount -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
+        mount -t "$FSTYPE" -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
         mkdir -p /mnt/boot/efi
-        mount "$PART_EFI" /mnt/boot/efi
+        mount -t vfat "$PART_EFI" /mnt/boot/efi
     else
         parted -s "$DISK" mklabel msdos mkpart primary "$FSTYPE" 1MiB 100% set 1 boot on
         settle
         wipefs -a "$PART_ROOT" 2>/dev/null || true
         make_root_fs
-        mount -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
+        mount -t "$FSTYPE" -o "$MOUNT_OPTS,$NOBARRIER" "$PART_ROOT" /mnt
     fi
 }
 

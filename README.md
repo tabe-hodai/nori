@@ -25,4 +25,4 @@ nori moves the machine into a rescue system in RAM and installs from there: ssh 
 
 ## Alpine
 
-`sh nori.sh --alpine` installs the latest Alpine stable instead, with its newest kernel and the same tools: about 13 s from the command to SSH on the new system, 125 MB on disk.
+`sh nori.sh --alpine` installs the latest Alpine stable instead, with its newest kernel and the same tools: about 13 s from the command to SSH on the new system, 124 MB on disk.
