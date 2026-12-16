@@ -240,7 +240,8 @@ make_root_fs() {
 }
 
 partition_and_mount() {
-    wipefs -a "$DISK" 2>/dev/null || true
+    # -f: no re-read of the partition table, which wipefs waits 0.25 s for; parted tells the kernel the new one
+    wipefs -a -f "$DISK" 2>/dev/null || true
     [ "$BTRFS" = 0 ] || btrfs device scan --forget 2>/dev/null || true
 
     if [ "$USE_UEFI" = 1 ]; then
