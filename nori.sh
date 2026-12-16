@@ -1,6 +1,6 @@
 #!/bin/sh
 # nori: install a minimal Debian 13 over this machine, from a rescue system in RAM.
-#   sh nori.sh [--ssh-key KEY] [--password PASS] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap SIZE] [--cn]
+#   sh nori.sh [--ssh-key KEY] [--password PASS] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap [SIZE]] [--cn]
 set -eu
 
 SUITE=trixie
@@ -8,7 +8,7 @@ MIRROR=http://deb.debian.org/debian
 ALPINE=https://dl-cdn.alpinelinux.org/alpine/latest-stable
 
 usage() {
-    echo "Usage: $0 [--ssh-key <public-key>] [--password <password>] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap SIZE] [--cn]" >&2
+    echo "Usage: $0 [--ssh-key <public-key>] [--password <password>] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap [SIZE]] [--cn]" >&2
     exit 1
 }
 die() { echo "nori: $*" >&2; exit 1; }
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
         --resume) RESUME=1; shift; continue ;;  # in the rescue
         --cn) CN=1; shift; continue ;;
         --btrfs) BTRFS=1; shift; continue ;;
+        --zswap) case ${2:--} in -*) ZSWAP=150%; shift; continue ;; esac ;;  # no SIZE: 1.5x the RAM
     esac
     [ $# -ge 2 ] || usage
     case $1:$2 in
@@ -61,9 +62,12 @@ case $ARCH in
     *) die "x86_64 or arm64 only" ;;
 esac
 
-# SIZE: 512, 512M, 1.5G or 200% of the RAM, in MB; with % as $2, a percentage stays one (zram's follows the RAM)
+# SIZE: 512, 512M, 1.5G or 200% of the RAM, in MB; with % as $2, a percentage stays one (zram's follows the RAM).
+# The RAM as sold: MemTotal (short of it by what the kernel keeps) rounded up to 2^n or 1.5 x 2^n MB, so 150% is
+# 1536 on 1 GB, 3072 on 2 GB, 4608 on 3 GB
 size() {
     _n=$(printf '%s\n' "$1" | awk -v pct="${2:-}" -v ram="$(awk '/^MemTotal:/ {print $2 / 1024}' /proc/meminfo 2>/dev/null)" '
+        BEGIN { if (ram > 0) { r = 1; while (r * 1.5 < ram) r *= 2; ram = r < ram ? r * 1.5 : r } }
         /^[0-9]*\.?[0-9]+[MmGg%]?$/ {
             n = $0 + 0
             if (/%$/) { if (pct) { n = int(n); if (n > 0) print n "%"; exit } n = n * ram / 100 }
