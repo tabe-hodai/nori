@@ -1,6 +1,6 @@
 #!/bin/sh
 # nori: install a minimal Debian 13 (or with --alpine, Alpine) over this machine, from a rescue system in RAM.
-#   sh nori.sh [--alpine] [--ssh-key KEY] [--password PASS] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap [SIZE]] [--cn]
+#   sh nori.sh [--alpine] [--ssh-key KEY] [--password PASS] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--sid] [--zram SIZE | --zswap [SIZE]] [--cn]
 set -eu
 
 SUITE=trixie
@@ -8,7 +8,7 @@ MIRROR=http://deb.debian.org/debian
 ALPINE=https://dl-cdn.alpinelinux.org/alpine/latest-stable
 
 usage() {
-    echo "Usage: $0 [--alpine] [--ssh-key <public-key>] [--password <password>] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--zram SIZE | --zswap [SIZE]] [--cn]" >&2
+    echo "Usage: $0 [--alpine] [--ssh-key <public-key>] [--password <password>] [--ssh-port PORT] [--ifname NAME] [--net dhcp|static] [--tz ZONE] [--btrfs] [--sid] [--zram SIZE | --zswap [SIZE]] [--cn]" >&2
     exit 1
 }
 die() { echo "nori: $*" >&2; exit 1; }
@@ -17,13 +17,14 @@ step() {
     echo "nori: $_t $*"; [ "$RESUME" = 0 ] || echo "nori: $*" > /dev/console 2>/dev/null || true
 }
 
-SSH_KEY= PASSWORD= PW_HASH= SSH_PORT= IFNAME= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 ZRAM= ZSWAP= DISK= USE_UEFI= OS=debian
+SSH_KEY= PASSWORD= PW_HASH= SSH_PORT= IFNAME= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 SID=0 ZRAM= ZSWAP= DISK= USE_UEFI= OS=debian
 while [ $# -gt 0 ]; do
     case $1 in
         --resume) RESUME=1; shift; continue ;;  # in the rescue
         --alpine) OS=alpine; shift; continue ;;
         --cn) CN=1; shift; continue ;;
-        --btrfs) BTRFS=1; shift; continue ;;
+        --btrfs) BTRFS=1 SID=1; shift; continue ;;  # sid's kernel too
+        --sid) SID=1; shift; continue ;;
         --zswap) case ${2:--} in -*) ZSWAP=150%; shift; continue ;; esac ;;  # no SIZE: 1.5x the RAM
     esac
     [ $# -ge 2 ] || usage
@@ -80,7 +81,7 @@ size() {
 [ -z "$ZRAM" ] || [ -z "$ZSWAP" ] || die "--zram or --zswap, not both"
 [ -z "$ZRAM" ] || ZRAM=$(size "$ZRAM" %) || exit 1
 [ -z "$ZSWAP" ] || ZSWAP=$(size "$ZSWAP") || exit 1
-[ "$OS" = debian ] || [ "$BTRFS$ZRAM$ZSWAP" = 0 ] || die "--alpine has no --btrfs, --zram or --zswap"
+[ "$OS" = debian ] || [ "$SID$ZRAM$ZSWAP" = 0 ] || die "--alpine has no --btrfs, --sid, --zram or --zswap"
 # --alpine: the rescue's tools to install it with
 ATOOLS="parted e2fsprogs dosfstools wipefs blkid curl"
 
@@ -267,7 +268,7 @@ partition_and_mount() {
 
 # closure Packages OUTDIR "A seeds" "B seeds" [OVERRIDE]: the package set in one pass (debootstrap's resolver takes a
 # minute). A: debootstrap's minbase choice; B: what apt adds. OVERRIDE: stanzas that replace the index's packages of
-# the same name (--btrfs: sid's kernel). Writes OUTDIR/Packages and OUTDIR/list.
+# the same name (--sid: sid's kernel). Writes OUTDIR/Packages and OUTDIR/list.
 closure() {
     perl - "$@" << 'PL'
 my ($pf, $out, $sa, $sb, $ov) = @ARGV;
@@ -322,7 +323,7 @@ for my $file (@files) {
 PL
 }
 
-# --btrfs: sid's index, fetched in the background alongside trixie's and cut down to its kernel packages. grep keeps
+# --sid: sid's index, fetched in the background alongside trixie's and cut down to its kernel packages. grep keeps
 # up with xzcat, where awk over the whole index takes three times as long. Checked later, in sid_kernel.
 sid_index() {
     _w=0
@@ -367,7 +368,7 @@ fast_mirror() {
     done
     rm -rf "$I"
     xzcat "$F/P.xz" > "$F/Packages" || return 1
-    [ "$BTRFS" = 0 ] || sid_kernel
+    [ "$SID" = 0 ] || sid_kernel
     closure "$F/Packages" "$_d" apt "$TARGET_PKGS" "$KOV" || return 1
     printf 'Suite: %s\nCodename: %s\nArchitectures: %s\nComponents: main\nSHA256:\n %s %s main/binary-%s/Packages\n' \
         "$SUITE" "$SUITE" "$DARCH" "$(sha256sum < "$_d/Packages" | cut -c1-64)" "$(wc -c < "$_d/Packages")" "$DARCH" > "$F/dists/$SUITE/Release"
@@ -440,8 +441,8 @@ Dir::Cache::srcpkgcache "";
 Acquire::Languages "none";
 EOF
     echo "deb $MIRROR $SUITE main" > /mnt/etc/apt/sources.list
-    # --btrfs: the latest kernel, from sid, and nothing else from there
-    [ "$BTRFS" = 0 ] || {
+    # --sid: the latest kernel, from sid, and nothing else from there
+    [ "$SID" = 0 ] || {
         mkdir -p /mnt/etc/apt/sources.list.d /mnt/etc/apt/preferences.d
         echo "deb $MIRROR sid main" > /mnt/etc/apt/sources.list.d/sid-kernel.list
         printf 'Package: linux-base linux-base-* linux-image-* linux-modules-* linux-binary-*\nPin: release n=sid\nPin-Priority: 500\n\nPackage: *\nPin: release n=sid\nPin-Priority: -10\n' \
@@ -455,8 +456,8 @@ set_target_pkgs() {
     if [ "$USE_UEFI" = 1 ]; then GRUB_PKGS="grub-efi-$DARCH-signed shim-signed efibootmgr"; else GRUB_PKGS=grub-pc; fi
     # the cloud kernel is built without zswap
     _k=linux-image-cloud-$DARCH; [ -z "$ZSWAP" ] || _k=linux-image-$DARCH
-    # --btrfs: sid's kernel (sid_kernel), which names dracut before initramfs-tools
-    [ "$BTRFS" = 0 ] || _k="initramfs-tools $_k"
+    # --sid: sid's kernel (sid_kernel), which names dracut before initramfs-tools
+    [ "$SID" = 0 ] || _k="initramfs-tools $_k"
     _x=; [ "$BTRFS" = 0 ] || _x=btrfs-progs; [ -z "$ZRAM" ] || _x="$_x zram-tools"
     TARGET_PKGS="systemd systemd-sysv dbus iproute2 ca-certificates e2fsprogs nano vim-tiny curl wget nftables sudo
         $_k openssh-server cron iputils-ping zip unzip rsync fuse3 systemd-timesyncd $_x
@@ -720,7 +721,7 @@ configure_swap() {
 }
 
 # --- --alpine: the stable release with its latest kernel (linux-virt), OpenRC and busybox, booted by syslinux (BIOS)
-# or GRUB (UEFI). No --btrfs, --zram or --zswap.
+# or GRUB (UEFI). No --btrfs, --sid, --zram or --zswap.
 set_alpine_pkgs() {
     if [ "$USE_UEFI" = 1 ]; then _b="grub grub-efi"; else _b=syslinux; fi
     # nori's Debian set, less what busybox does (cron, NTP, syslog, vi); vim runs busybox's vi. The kernel,
@@ -1088,7 +1089,7 @@ RC
     } > "$S/etc/ssh/sshd_config"
     rm -f "$S/dev/console"; mknod -m 600 "$S/dev/console" c 5 1
     cp "$0" "$S/root/nori.sh"
-    for v in SSH_KEY PW_HASH SSH_PORT IFNAME NET_MODE TZ_NAME CN BTRFS ZRAM ZSWAP DISK USE_UEFI OS; do
+    for v in SSH_KEY PW_HASH SSH_PORT IFNAME NET_MODE TZ_NAME CN BTRFS SID ZRAM ZSWAP DISK USE_UEFI OS; do
         eval "_v=\${$v:-}"; printf '%s=%s\n' "$v" "$(q "$_v")"
     done > "$S/root/nori.env"
 
@@ -1159,9 +1160,9 @@ else
     I=/tmp/nori-index IPID=
     [ "$RESUME" = 0 ] || { rm -rf "$I"; mkdir -p "$I"; { wget -q -O "$I/InRelease" "$MIRROR/dists/$SUITE/InRelease" &&
         wget -q -O "$I/P.xz" "$MIRROR/dists/$SUITE/main/binary-$DARCH/Packages.xz"; } >/dev/null 2>&1 & IPID=$!; }
-    # --btrfs: sid's index too, for its kernel
+    # --sid: sid's index too, for its kernel
     SI=/tmp/nori-sid SPID= KOV=
-    [ "$BTRFS" = 0 ] || { rm -rf "$SI"; mkdir -p "$SI"; sid_index > /dev/null 2>&1 & SPID=$!; }
+    [ "$SID" = 0 ] || { rm -rf "$SI"; mkdir -p "$SI"; sid_index > /dev/null 2>&1 & SPID=$!; }
 fi
 prepare_host
 [ "$USE_STATIC" = 1 ] && detect_network || true
