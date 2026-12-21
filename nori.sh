@@ -17,7 +17,7 @@ step() {
     echo "nori: $_t $*"; [ "$RESUME" = 0 ] || echo "nori: $*" > /dev/console 2>/dev/null || true
 }
 
-SSH_KEY= PASSWORD= PW_HASH= SSH_PORT= IFNAME= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 SID=0 ZRAM= ZSWAP= DISK= USE_UEFI= OS=debian
+SSH_KEY= PASSWORD= PW_HASH= SSH_PORT= SSH_PORTS= IFNAME= NET_MODE= TZ_NAME= RESUME=0 CN=0 BTRFS=0 SID=0 ZRAM= ZSWAP= DISK= USE_UEFI= OS=debian
 while [ $# -gt 0 ]; do
     case $1 in
         --resume) RESUME=1; shift; continue ;;  # in the rescue
@@ -556,7 +556,9 @@ configure_ssh() {
         _l=prohibit-password _w=no
     fi
     mkdir -p /mnt/etc/ssh/sshd_config.d/
-    { [ "${SSH_PORT:-22}" = 22 ] || printf 'Port %s\n' "$SSH_PORT"
+    # the ports kept from the old system (or --ssh-port's), else --ssh-port's on a live system, else 22
+    _sp=${SSH_PORTS:-${SSH_PORT:-22}}
+    { [ "$_sp" = 22 ] || for p in $_sp; do printf 'Port %s\n' "$p"; done
       printf 'PermitRootLogin %s\nPasswordAuthentication %s\n' "$_l" "$_w"
       [ "$OS" = debian ] || echo 'AllowTcpForwarding yes'   # Alpine's default is no, Debian's yes
     } > /mnt/etc/ssh/sshd_config.d/99-local.conf
@@ -998,8 +1000,24 @@ takeover() {
     NM= p=$(readlink -f "/sys/class/net/$D/device")   # the NIC's drivers, bus first
     while [ "${#p}" -gt 12 ]; do [ ! -e "$p/driver/module" ] || { m=$(readlink -f "$p/driver/module"); NM="${m##*/} $NM"; }; p=${p%/*}; done
     NS=$(awk '$1 == "nameserver" && $2 !~ /^(127\.|::1$)/ && !s[$2]++ {printf "%s ", $2}' /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null || true)
-    PORT=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)
-    PORT=${PORT:-22}; SSH_PORT=${SSH_PORT:-$PORT}
+    # The SSH ports stay: all those sshd listens on beyond loopback, as ssh.socket has them when it starts sshd (sshd
+    # then ignores sshd_config), else as sshd -T has them (sshd may be off the PATH, after su; OpenSSH 10.6 capitalizes
+    # its keywords). This session's port joins them if something listens there (sshd -p) or nothing else is known;
+    # a shell in tmux may carry an old one. --ssh-port replaces them on the new system; the rescue listens on both.
+    PORTS=$( { if systemctl -q is-active ssh.socket; then systemctl show -p Listen --value ssh.socket | awk '$2 == "(Stream)"'
+        else (PATH=$PATH:/usr/sbin:/sbin; sshd -T) | awk 'tolower($1) == "listenaddress" {print $2}'; fi; } 2>/dev/null |
+        awk '$1 !~ /^(127\.|\[::1\])/ {p = $1; sub(/.*:/, "", p); if (p ~ /^[0-9]+$/ && !s[p]++) printf "%s ", p}' || true)
+    _cp=${SSH_CONNECTION:-}; _cp=${_cp##* }; case $_cp in *[!$_num]*) _cp= ;; esac
+    [ -z "$_cp" ] || case " $PORTS" in
+        *" $_cp "*) ;;
+        " ") PORTS=$_cp ;;
+        *) cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk -v p=":$(printf %04X "$_cp")" \
+            '$4 == "0A" && substr($2, length($2) - 4) == p {f = 1} END {exit !f}' && PORTS="$PORTS$_cp" || true ;;
+    esac
+    PORTS=${PORTS% }
+    [ -n "$PORTS" ] || { PORTS=22; echo "nori: can't tell the SSH port, so 22 (else give --ssh-port)" >&2; }
+    SSH_PORTS=${SSH_PORT:-$PORTS}
+    RPORTS=$(printf '%s\n' $PORTS $SSH_PORTS | awk '!s[$0]++' | tr '\n' ' '); RPORTS=${RPORTS% }
     get() {
         if command -v curl >/dev/null; then curl -fsSL --retry 3 -o "$2" "$1"
         elif command -v wget >/dev/null; then wget -q -O "$2" "$1"; else die "install curl or wget first"; fi || die "could not fetch $1"
@@ -1083,13 +1101,12 @@ RC
     awk -F: -v OFS=: -v h="${PW_HASH:-*}" '$1 == "root" {$2 = h} 1' "$S/etc/shadow" > "$W/shadow" && cat "$W/shadow" > "$S/etc/shadow"
     rm -f "$W/shadow"
     [ -n "$PW_HASH" ] && _l=yes _w=yes || _l=prohibit-password _w=no
-    # the current port, and the new one if --ssh-port changes it
-    { printf 'Port %s\n' "$PORT"; [ "$SSH_PORT" = "$PORT" ] || printf 'Port %s\n' "$SSH_PORT"
+    { for p in $RPORTS; do printf 'Port %s\n' "$p"; done
       printf 'PermitRootLogin %s\nPasswordAuthentication %s\nKbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n' "$_l" "$_w"
     } > "$S/etc/ssh/sshd_config"
     rm -f "$S/dev/console"; mknod -m 600 "$S/dev/console" c 5 1
     cp "$0" "$S/root/nori.sh"
-    for v in SSH_KEY PW_HASH SSH_PORT IFNAME NET_MODE TZ_NAME CN BTRFS SID ZRAM ZSWAP DISK USE_UEFI OS; do
+    for v in SSH_KEY PW_HASH SSH_PORT SSH_PORTS IFNAME NET_MODE TZ_NAME CN BTRFS SID ZRAM ZSWAP DISK USE_UEFI OS; do
         eval "_v=\${$v:-}"; printf '%s=%s\n' "$v" "$(q "$_v")"
     done > "$S/root/nori.env"
 
@@ -1131,7 +1148,7 @@ RC
         fi
     fi
     trap - EXIT
-    [ "$SSH_PORT" = "$PORT" ] || step "SSH port $SSH_PORT on the new system ($PORT and $SSH_PORT on the rescue)"
+    [ "$RPORTS" = "$SSH_PORTS" ] && step "SSH port: $SSH_PORTS" || step "SSH port: $SSH_PORTS on the new system, $RPORTS on the rescue"
     step "switching to the rescue: ssh in again in a few seconds and tail -f /var/log/nori.log"
     stop_all
     [ "$KX" = 0 ] || if [ "$KT" = 0 ]; then perl -e 'syscall(shift, 0xfee1dead, 672274793, 0x45584543, 0)' "$NR_RB"; else kx -e; fi || true
