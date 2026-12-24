@@ -644,7 +644,8 @@ configure_zram() {
 # zswap holds reserves a slot there, so the swap's size caps how much it can hold.
 zswap_on() {
     mkdir -p /mnt/etc/default/grub.d /mnt/etc/tmpfiles.d /mnt/etc/initramfs-tools/conf.d
-    printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT zswap.enabled=1 zswap.zpool=zsmalloc zswap.max_pool_percent=25 zswap.shrinker_enabled=0"\n' \
+    # no zswap.zpool: zsmalloc is trixie's default, and sid's kernel has no other pool (nor the parameter)
+    printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT zswap.enabled=1 zswap.max_pool_percent=25 zswap.shrinker_enabled=0"\n' \
         > /mnt/etc/default/grub.d/95-zswap.cfg
     # zstd is a module, not ready when zswap starts at boot: switched to once it is
     printf "w /sys/module/zswap/parameters/compressor - - - - zstd\n" > /mnt/etc/tmpfiles.d/zswap-compressor.conf
