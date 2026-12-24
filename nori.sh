@@ -25,7 +25,7 @@ while [ $# -gt 0 ]; do
         --cn) CN=1; shift; continue ;;
         --btrfs) BTRFS=1 SID=1; shift; continue ;;  # sid's kernel too
         --sid) SID=1; shift; continue ;;
-        --zswap) case ${2:--} in -*) ZSWAP=150%; shift; continue ;; esac ;;  # no SIZE: 1.5x the RAM
+        --zswap) case ${2:--} in -*) ZSWAP=150% SID=1; shift; continue ;; esac ;;  # no SIZE: 1.5x the RAM; sid's kernel too
     esac
     [ $# -ge 2 ] || usage
     case $1:$2 in
@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
         --ifname:?*) IFNAME=$2 ;;
         --net:dhcp) NET_MODE=1 ;; --net:static) NET_MODE=2 ;;
         --tz:*) TZ_NAME=$2 ;;
-        --zram:?*) ZRAM=$2 ;; --zswap:?*) ZSWAP=$2 ;;
+        --zram:?*) ZRAM=$2 SID=1 ;; --zswap:?*) ZSWAP=$2 SID=1 ;;  # sid's kernel too
         *) usage ;;
     esac
     shift 2
@@ -644,7 +644,7 @@ configure_zram() {
 # zswap holds reserves a slot there, so the swap's size caps how much it can hold.
 zswap_on() {
     mkdir -p /mnt/etc/default/grub.d /mnt/etc/tmpfiles.d /mnt/etc/initramfs-tools/conf.d
-    # no zswap.zpool: zsmalloc is trixie's default, and sid's kernel has no other pool (nor the parameter)
+    # no zswap.zpool: sid's kernel has only zsmalloc, and no such parameter
     printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT zswap.enabled=1 zswap.max_pool_percent=25 zswap.shrinker_enabled=0"\n' \
         > /mnt/etc/default/grub.d/95-zswap.cfg
     # zstd is a module, not ready when zswap starts at boot: switched to once it is
