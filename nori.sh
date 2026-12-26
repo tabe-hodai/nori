@@ -500,6 +500,48 @@ fs_spec() {
     fi
 }
 
+# --btrfs: a crash can leave a log tree that fails to replay, and then the root fails to mount: the boot stops in
+# the initramfs, or loops with panic=. The log tree holds only what was fsync'd since the last commit (30 s at
+# most): the initramfs drops it, if the rest mounts without it, and the host boots. A clean boot costs one
+# superblock read (5 ms); a log tree that replays, one more mount (30 ms).
+btrfs_log_rescue() {
+    mkdir -p /mnt/etc/initramfs-tools/scripts/local-premount
+    cat > /mnt/etc/initramfs-tools/scripts/local-premount/nori-btrfs-log << 'HOOK'
+#!/bin/sh
+# nori --btrfs: a log tree that fails to replay is dropped (see nori.sh). Shell builtins and klibc only: no busybox.
+PREREQ="btrfs"
+prereqs() { echo "$PREREQ"; }
+case $1 in prereqs) prereqs; exit 0 ;; esac
+
+[ -x /bin/btrfs ] && [ -b "$ROOT" ] || exit 0
+sb=$(/bin/btrfs inspect-internal dump-super "$ROOT" 2>/dev/null)
+lr=0 ok=0
+while read -r k v r; do
+    case $k in
+        magic) [ "$r" = "[match]" ] && ok=1 ;;
+        log_root) lr=$v ;;
+    esac
+done << EOF
+$sb
+EOF
+# not btrfs, or a clean shutdown: no log tree
+[ "$ok" = 1 ] && [ "$lr" != 0 ] || exit 0
+
+m=${rootmnt:-/root}
+# a mount replays the log tree, a read-only one too: when that works, the real mount finds nothing to replay
+if mount -r -t btrfs "$ROOT" "$m" 2>/dev/null; then umount "$m"; exit 0; fi
+# the rest must mount without the log tree; if it doesn't, more than the log is broken: left as it is
+mount -r -t btrfs -o rescue=nologreplay "$ROOT" "$m" 2>/dev/null || exit 0
+umount "$m"
+echo "<3>nori: the btrfs log tree on $ROOT (log_root $lr) fails to replay: dropped, losing what was fsync'd in the last seconds before the crash" > /dev/kmsg
+/bin/btrfs rescue zero-log "$ROOT" 2>&1 | while read -r l; do echo "<3>nori: $l" > /dev/kmsg; done
+# for after the boot (initramfs-tools moves /run to the new root): the superblock as it was
+echo "$sb" > /run/nori-btrfs-log-dropped
+exit 0
+HOOK
+    chmod 755 /mnt/etc/initramfs-tools/scripts/local-premount/nori-btrfs-log
+}
+
 configure_system() {
     ROOT_SPEC=$(fs_spec "$PART_ROOT" root)
     if [ "$USE_UEFI" = 1 ]; then
@@ -536,6 +578,7 @@ EOF
     # gzip: zstd would need the zstd tool
     mkdir -p /mnt/etc/initramfs-tools/conf.d
     echo COMPRESS=gzip > /mnt/etc/initramfs-tools/conf.d/compress
+    [ "$BTRFS" = 0 ] || btrfs_log_rescue
     # vi out of compatible mode; vim runs it too until a full vim is installed
     sed -i 's/^set compatible$/set nocompatible backspace=indent,eol,start showmode/' /mnt/etc/vim/vimrc.tiny
     chroot /mnt update-alternatives --quiet --install /usr/bin/vim vim /usr/bin/vim.tiny 10
