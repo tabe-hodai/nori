@@ -619,7 +619,8 @@ configure_network() {
     mkdir -p /mnt/etc/systemd/network
     # --ifname: the card renamed and configured by its MAC, so the network comes up whatever its name
     # (Type=ether: not the VLANs, bonds and bridges that share the MAC)
-    _m='Name=en*'
+    # without it, en* or eth*: a card udev can't name (Hyper-V's netvsc) keeps the kernel's eth0
+    _m='Name=en* eth*'
     [ -z "$IFNAME" ] || { _m=$(printf 'MACAddress=%s\nType=ether' "$NIC_MAC")
         printf '[Match]\n%s\n\n[Link]\nName=%s\n' "$_m" "$IFNAME" > /mnt/etc/systemd/network/10-nori.link; }
     if [ "$USE_STATIC" = 1 ]; then
